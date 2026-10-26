@@ -1,0 +1,15 @@
+[Unit]
+Description=MiniCPM OpenAI-compatible proxy (Hugging Face Space)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/MiniCPM-Proxy
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 %h/MiniCPM-Proxy/proxy.py --host 127.0.0.1 --port 8010 --api-key-file %h/MiniCPM-Proxy/.api-key
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

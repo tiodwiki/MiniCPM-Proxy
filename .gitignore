@@ -1,0 +1,6 @@
+.api-key
+__pycache__/
+*.py[cod]
+proxy.pid
+*.log
+.DS_Store
