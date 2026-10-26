@@ -1,18 +1,18 @@
-# OpenAI-compatible proxy untuk Space `openbmb/MiniCPM-V-4.7-Demo`
+# OpenAI-compatible proxy for the `openbmb/MiniCPM-V-4.7-Demo` Space
 
-Space tersebut **bukan** OpenAI endpoint. Isinya UI Gradio yang memanggil
-`https://api.modelbest.cn/v1` memakai API key milik OpenBMB. Endpoint yang
-tersedia hanya Gradio API `/predict`.
+That Space is **not** an OpenAI endpoint. It hosts a Gradio UI that calls
+`https://api.modelbest.cn/v1` with OpenBMB's API key. The only exposed endpoint
+is the Gradio API `/predict`.
 
-`proxy.py` membungkus Gradio API itu menjadi endpoint OpenAI:
+`proxy.py` wraps that Gradio API and exposes OpenAI-compatible endpoints:
 
 - `GET  /v1/models`
-- `POST /v1/chat/completions` (streaming & non-streaming)
+- `POST /v1/chat/completions` (streaming and non-streaming)
 - `GET  /health`
 
-Hanya butuh Python 3.9+, tanpa dependency (stdlib).
+Requires Python 3.9+; standard library only, no dependencies.
 
-## Instalasi
+## Installation
 
 ```bash
 git clone https://github.com/tiodwiki/MiniCPM-Proxy.git
@@ -22,18 +22,18 @@ chmod 600 .api-key
 ./run.sh
 ```
 
-Proxy listen di `http://127.0.0.1:8010/v1`. Untuk permanen, salin
-`deploy/minicpm-proxy.service.example` ke
-`~/.config/systemd/user/minicpm-proxy.service`, sesuaikan path-nya, lalu:
+The proxy listens on `http://127.0.0.1:8010/v1`. To run it permanently, copy
+`deploy/minicpm-proxy.service.example` to
+`~/.config/systemd/user/minicpm-proxy.service`, adjust the paths, then:
 
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now minicpm-proxy
 ```
 
-## Jalankan
+## Running
 
-Kalau memakai systemd:
+With systemd:
 
 ```bash
 systemctl --user status minicpm-proxy
@@ -41,30 +41,30 @@ systemctl --user restart minicpm-proxy
 journalctl --user -u minicpm-proxy -f
 ```
 
-Kalau manual:
+Manually:
 
 ```bash
 cd MiniCPM-Proxy
 ./run.sh
 ```
 
-`.api-key` berisi key lokal yang dibuat saat instalasi. Key ini hanya berlaku
-untuk proxy ini, bukan key API ModelBest/OpenBMB.
+`.api-key` contains the local key generated during installation. It only applies
+to this proxy and is not a ModelBest/OpenBMB API key.
 
-Kalau perlu diakses dari container/mesin lain:
+To access the proxy from another container or machine:
 
 ```bash
 HOST=0.0.0.0 ./run.sh
 ```
 
 Base URL: `http://127.0.0.1:8010/v1`  
-API key: isi `.api-key`
+API key: the contents of `.api-key`
 
-Opsi lain: `--space <url-space-lain>`, `--timeout <detik>`, `--host`, `--port`.
+Other options: `--space <other-space-url>`, `--timeout <seconds>`, `--host`, `--port`.
 
 ## OpenCode
 
-Tambahkan provider berikut ke `~/.config/opencode/opencode.json`:
+Add the following provider to `~/.config/opencode/opencode.json`:
 
 ```jsonc
 {
@@ -112,34 +112,34 @@ Tambahkan provider berikut ke `~/.config/opencode/opencode.json`:
 }
 ```
 
-Model yang tersedia:
+Available models:
 
 ```text
 minicpm/MiniCPM-V-4.7-1B
 minicpm/MiniCPM-V-4.7-35B-A3B
 ```
 
-Pilih lewat `/models` di TUI, atau langsung:
+Select one via `/models` in the TUI, or directly:
 
 ```bash
-opencode run --model minicpm/MiniCPM-V-4.7-35B-A3B "Halo"
+opencode run --model minicpm/MiniCPM-V-4.7-35B-A3B "Hello"
 ```
 
-Untuk tugas agent/tool calling, pakai **35B-A3B**. Model 1B bisa chat dan
-melihat gambar, tetapi belum stabil untuk memanggil tool.
+Use **35B-A3B** for agent/tool-calling tasks. The 1B model can chat and
+understand images, but its tool calling is not yet reliable.
 
-Varian thinking (untuk OCR/reasoning sulit) tersedia lewat:
+The thinking variant (for hard OCR/reasoning) is available via:
 
 ```bash
 opencode run --thinking --model "minicpm/MiniCPM-V-4.7-35B-A3B#thinking" "..."
 ```
 
-Thinking menambah latency dan token, jadi jangan dipakai sebagai default.
+Thinking adds latency and tokens, so do not use it as the default.
 
-## Pakai dari client OpenAI
+## Using from an OpenAI client
 
 Base URL: `http://127.0.0.1:8010/v1`  
-API key: isi `.api-key` (atau nilai `--api-key` kalau diisi manual).
+API key: the contents of `.api-key` (or the `--api-key` value if set manually).
 
 ### Python
 
@@ -149,22 +149,22 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8010/v1", api_key="dummy")
 
 resp = client.chat.completions.create(
-    model="MiniCPM-V-4.7-1B",          # atau MiniCPM-V-4.7-35B-A3B
-    messages=[{"role": "user", "content": "Halo, perkenalkan dirimu singkat."}],
+    model="MiniCPM-V-4.7-1B",          # or MiniCPM-V-4.7-35B-A3B
+    messages=[{"role": "user", "content": "Hello, introduce yourself briefly."}],
 )
 print(resp.choices[0].message.content)
 
 # Streaming
 stream = client.chat.completions.create(
     model="MiniCPM-V-4.7-1B",
-    messages=[{"role": "user", "content": "Hitung 1 sampai 5."}],
+    messages=[{"role": "user", "content": "Count from 1 to 5."}],
     stream=True,
 )
 for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
 
-### Gambar
+### Images
 
 ```python
 resp = client.chat.completions.create(
@@ -172,93 +172,94 @@ resp = client.chat.completions.create(
     messages=[{
         "role": "user",
         "content": [
-            {"type": "text", "text": "Jelaskan isi gambar ini."},
-            {"type": "image_url", "image_url": {"url": "https://contoh.com/foto.jpg"}},
+            {"type": "text", "text": "Describe what is in this image."},
+            {"type": "image_url", "image_url": {"url": "https://example.com/photo.jpg"}},
         ],
     }],
 )
 ```
 
-URL `http(s)` dan data URL (`data:image/png;base64,...`) sama-sama didukung.
-Video bisa lewat part `{"type": "video_url", ...}` (maks. 1 video per percakapan,
-tidak boleh dicampur gambar).
+Both `http(s)` URLs and data URLs (`data:image/png;base64,...`) are supported.
+Video can be sent with a `{"type": "video_url", ...}` part (max. 1 video per
+conversation, and it cannot be mixed with images).
 
-## Kesesuaian dengan docs resmi (v4.7 CookBook)
+## Compatibility with the official docs (v4.7 CookBook)
 
-Dibandingkan dengan rekomendasi resmi di
+Compared with the official recommendations at
 <https://github.com/OpenSQZ/MiniCPM-V-CookBook/blob/main/docs/pages/v4.7/overview.md>:
 
-| Parameter | Rekomendasi resmi | Setup sekarang |
+| Parameter | Official recommendation | Current setup |
 |---|---|---|
-| Model | 35B-A3B untuk kualitas/high-throughput; 1B untuk edge | 35B untuk tool/agent; 1B tersedia untuk chat |
+| Model | 35B-A3B for quality/high throughput; 1B for edge | 35B for tools/agents; 1B available for chat |
 | Context | 256K | 262144 |
-| `temperature` | 0.7 | 0.7 (dikirim OpenCode) |
+| `temperature` | 0.7 | 0.7 (sent by OpenCode) |
 | `top_p` | 0.95 | 0.95 |
 | `top_k` | 100 | 100 |
-| `repetition_penalty` | 1.03 | Tidak bisa lewat Space |
-| `min_p` / `presence_penalty` | 0.0 / 0 | Default, tidak dikirim |
-| Thinking | Off untuk jawaban biasa; on untuk OCR/reasoning sulit | Off default; varian `#thinking` |
-| `max_slice_nums` | 36 gambar, 1 video | Otomatis 36 / 1 |
-| `downsample_mode` | 4x untuk detail, 16x untuk efisiensi | 4x gambar, 16x video |
-| `max_num_frames` | 128 | 64 (batas Space) |
-| System role | Didukung native | Digabung ke user pertama |
-| Tool calling | Didukung | Didukung; 35B sudah dites |
+| `repetition_penalty` | 1.03 | Not available through the Space |
+| `min_p` / `presence_penalty` | 0.0 / 0 | Defaults, not sent |
+| Thinking | Off for normal answers; on for hard OCR/reasoning | Off by default; `#thinking` variant |
+| `max_slice_nums` | 36 for images, 1 for video | Automatic 36 / 1 |
+| `downsample_mode` | 4x for detail, 16x for efficiency | 4x images, 16x video |
+| `max_num_frames` | 128 | 64 (Space limit) |
+| System role | Natively supported | Merged into the first user turn |
+| Tool calling | Supported | Supported; tested with 35B |
 
-Yang tidak bisa diperbaiki dari sisi proxy karena dibatasi API Space:
+Things that cannot be fixed on the proxy side because of Space API limits:
 
-- `repetition_penalty=1.03` tidak diekspos oleh `predict` di Space.
-- `max_num_frames` dibatasi 64, bukan 128.
-- Tidak ada role `system` asli.
-- `stack_frames` dan `use_image_id` tidak diekspos.
-- Kuota demo, concurrency 4, dan Space bisa tidur.
+- `repetition_penalty=1.03` is not exposed by the Space's `predict` endpoint.
+- `max_num_frames` is capped at 64, not 128.
+- There is no native `system` role.
+- `stack_frames` and `use_image_id` are not exposed.
+- Demo quota, concurrency of 4, and the Space can sleep.
 
-Untuk hasil paling maksimal, jalankan model sendiri via vLLM (`vllm serve ...`)
-atau pakai API resmi dengan key sendiri. Di mesin ini tidak ada GPU (2 vCPU,
-11 GB RAM), jadi self-host 35B-A3B tidak realistis; API resmi adalah jalur
-terbaik, proxy Space ini jalur hemat untuk eksperimen.
+For maximum quality, run the model yourself with vLLM (`vllm serve ...`) or use
+the official API with your own key. The setup machine has no GPU (2 vCPU,
+11 GB RAM), so self-hosting 35B-A3B is unrealistic; the official API is the best
+path, and this Space proxy is a low-cost option for experiments.
 
-## Yang perlu diketahui
+## Things to know
 
-| Hal | Status |
+| Item | Status |
 |---|---|
-| `system` / `developer` message | Digabung ke user turn pertama, karena Space tidak punya role system |
-| `stream` + `stream_options.include_usage` | Didukung |
-| `temperature`, `top_p`, `top_k`, `max_tokens` | Didukung |
-| Thinking / reasoning | Set `"thinking": true`; hasil di `reasoning_content` |
-| `tools` / `tool_choice` | Didukung, termasuk replay assistant tool call + hasil tool multi-turn |
-| `stop`, `n`, `response_format`/JSON schema, `logprobs` | Tidak didukung |
-| Batas | 64 gambar per percakapan, upload maks. 100 MB |
-| Concurrency | Space membatasi 4 request bersamaan, sisanya antre |
-| Sleep | Space tidur setelah ±48 jam tanpa trafik; request pertama bisa lambat |
+| `system` / `developer` message | Merged into the first user turn because the Space has no system role |
+| `stream` + `stream_options.include_usage` | Supported |
+| `temperature`, `top_p`, `top_k`, `max_tokens` | Supported |
+| Thinking / reasoning | Set `"thinking": true`; output appears in `reasoning_content` |
+| `tools` / `tool_choice` | Supported, including replaying assistant tool calls and multi-turn tool results |
+| `stop`, `n`, `response_format`/JSON schema, `logprobs` | Not supported |
+| Limits | 64 images per conversation, uploads up to 100 MB |
+| Concurrency | The Space allows 4 concurrent requests; excess requests queue |
+| Sleep | The Space sleeps after roughly 48 hours without traffic; the first request may be slow |
 
-**Peringatan:** proxy ini memakai API key demo OpenBMB yang ada di Space. Untuk
-pemakaian rutin/produksi jangan bergantung pada ini — kuota bisa habis, rate
-limit bisa berubah, dan Space bisa dimodifikasi pemiliknya. Jangan ekspos proxy
-ke internet tanpa `--api-key`.
+**Warning:** this proxy uses the OpenBMB demo API key embedded in the Space. Do
+not rely on it for routine or production use — the quota can run out, rate
+limits can change, and the Space owner can modify it. Do not expose the proxy
+to the internet without `--api-key`.
 
-## Alternatif yang lebih proper
+## More production-ready alternatives
 
-1. **API resmi (paling gampang, sudah OpenAI-compatible)**  
-   Buat key di <https://platform.modelbest.cn>, lalu:
+1. **Official API (easiest, already OpenAI-compatible)**  
+   Create a key at <https://platform.modelbest.cn>, then:
 
    ```python
    client = OpenAI(
        base_url="https://api.modelbest.cn/v1",
-       api_key="KEY_ANDA",
+       api_key="YOUR_API_KEY",
    )
    ```
 
-   Tidak perlu Space atau proxy sama sekali.
+   No Space or proxy needed.
 
-2. **Self-host model 1B** (butuh GPU):
+2. **Self-host the 1B model** (requires a GPU):
 
    ```bash
    transformers serve openbmb/MiniCPM-V-4.7-1B --port 8000 --host 0.0.0.0
    ```
 
-   Server `transformers serve` sudah OpenAI-compatible. Untuk 35B-A3B atau
-   performa produksi, pakai vLLM/SGLang sesuai cookbook OpenBMB.
+   `transformers serve` is already OpenAI-compatible. For 35B-A3B or production
+   performance, use vLLM/SGLang as described in the OpenBMB cookbook.
 
-3. **Fork Space + tambah route `/v1/chat/completions`**  
-   Bisa, karena `app.py` sudah berisi logika forwarding ke upstream. Tapi tetap
-   butuh API key sendiri, jadi tidak ada keuntungan dibanding opsi 1.
+3. **Fork the Space and add a `/v1/chat/completions` route**  
+   This is possible because `app.py` already contains the forwarding logic to
+   the upstream API. However, it still requires your own API key, so there is no
+   advantage over option 1.
