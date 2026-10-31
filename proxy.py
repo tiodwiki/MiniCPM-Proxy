@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible shim for the openbmb/MiniCPM-V-4.7-Demo Hugging Face Space.
+"""OpenAI-compatible shim for MiniCPM-V 4.7 with two upstream modes.
 
-The Space only exposes a Gradio API (`/gradio_api/call/predict`). This process
-translates OpenAI Chat Completions requests into calls to that Gradio API and
-streams the result back in OpenAI SSE format.
-
-Standard library only -- no pip install required.
+Space mode (default): the openbmb/MiniCPM-V-4.7-Demo Hugging Face Space only
+exposes a Gradio API (`/gradio_api/call/predict`). OpenAI Chat Completions
+requests are translated into calls to that Gradio API and streamed back in
+OpenAI SSE format.
 
     python3 proxy.py --port 8010
 
+Direct mode: skip the Space entirely and forward to an OpenAI-compatible
+upstream (api.modelbest.cn / api.modelbest.ai). This is the recommended mode
+while every public MiniCPM demo Space either runs with a deactivated demo key
+or no key at all, and needs your own ModelBest (MAP) API key:
+
+    python3 proxy.py --upstream https://api.modelbest.cn/v1 \
+        --upstream-key-file .modelbest-key --port 8010
+
 Then point any OpenAI client at http://127.0.0.1:8010/v1.
+
+Standard library only -- no pip install required.
 """
 
 from __future__ import annotations
@@ -42,6 +51,8 @@ CONFIG = {
     "space": SPACE_URL,
     "timeout": 660.0,
     "api_key": None,
+    "upstream": None,
+    "upstream_key": None,
 }
 
 _UPLOAD_CACHE: dict[str, dict] = {}
@@ -506,6 +517,272 @@ def snapshot_of(parsed: Any) -> dict | None:
 
 
 # --------------------------------------------------------------------------
+# Direct upstream mode (OpenAI-compatible API, no Gradio Space involved)
+# --------------------------------------------------------------------------
+
+class UpstreamHTTPError(Exception):
+    def __init__(self, code: int, body_text: str) -> None:
+        super().__init__(f"Upstream HTTP {code}: {body_text[:200]}")
+        self.code = code
+        self.body_text = body_text
+
+
+def direct_content(content: Any) -> Any:
+    """Normalize one message content value for the upstream API."""
+    if content is None or isinstance(content, str):
+        return content or ""
+    if not isinstance(content, list):
+        raise ValueError("Message content must be a string, an array, or null")
+
+    parts: list[dict] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind in ("text", "input_text"):
+            text = str(part.get("text", ""))
+            if text:
+                parts.append({"type": "text", "text": text})
+        elif kind in ("image_url", "input_image"):
+            image = part.get("image_url") or part.get("image") or {}
+            url = image.get("url") if isinstance(image, dict) else image
+            if not isinstance(url, str) or not url:
+                raise ValueError("image_url part is missing a URL")
+            parts.append({"type": "image_url", "image_url": {"url": url}})
+        elif kind == "video_url":
+            video = part.get("video_url") or {}
+            url = video.get("url") if isinstance(video, dict) else video
+            if not isinstance(url, str) or not url:
+                raise ValueError("video_url part is missing a URL")
+            parts.append({"type": "video_url", "video_url": {"url": url}})
+        else:
+            raise ValueError(f"Unsupported content part type: {kind}")
+    return parts or ""
+
+
+def direct_tool_calls(value: Any) -> list[dict] | None:
+    """Validate assistant tool_calls the way the OpenAI API expects them."""
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        return None
+    calls: list[dict] = []
+    for call in value:
+        if not isinstance(call, dict) or call.get("type") != "function":
+            continue
+        function = call.get("function") or {}
+        name = function.get("name")
+        arguments = function.get("arguments")
+        if not isinstance(call.get("id"), str) or not call["id"] or not isinstance(name, str) or not name:
+            continue
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments or {}, ensure_ascii=False)
+        calls.append({
+            "id": call["id"],
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        })
+    return calls or None
+
+
+def direct_messages(messages: list[dict]) -> list[dict]:
+    """Pass messages through; system/developer keep their own role (native support)."""
+    out: list[dict] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            raise ValueError("Each message must be an object")
+        role = msg.get("role")
+        if role in ("system", "developer"):
+            text = text_of(msg.get("content"))
+            if text:
+                out.append({"role": "system", "content": text})
+        elif role == "user":
+            item = {"role": "user", "content": direct_content(msg.get("content"))}
+            if isinstance(msg.get("name"), str):
+                item["name"] = msg["name"]
+            out.append(item)
+        elif role == "assistant":
+            content = msg.get("content")
+            item: dict = {"role": "assistant", "content": content if isinstance(content, (str, type(None))) else text_of(content)}
+            calls = direct_tool_calls(msg.get("tool_calls"))
+            if calls:
+                item["tool_calls"] = calls
+            out.append(item)
+        elif role == "tool":
+            item = {
+                "role": "tool",
+                "tool_call_id": msg.get("tool_call_id"),
+                "content": _tool_content(msg.get("content")),
+            }
+            if isinstance(msg.get("name"), str):
+                item["name"] = msg["name"]
+            out.append(item)
+        else:
+            raise ValueError(f"Unsupported message role: {role}")
+    return out
+
+
+def direct_tool_choice(choice: Any, names: set[str]) -> Any:
+    choice = normalize_tool_choice(choice)
+    if choice.startswith("function:"):
+        name = choice[9:]
+        if name in names:
+            return {"type": "function", "function": {"name": name}}
+        return "auto"
+    return choice
+
+
+def build_direct_payload(body: dict) -> tuple[dict, str]:
+    """Build an OpenAI-compatible payload for the direct upstream API."""
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages must be a non-empty array")
+    model = normalize_model(body.get("model"))
+
+    temperature = max(0.0, min(2.0, float(body.get("temperature", 0.7))))
+    top_p = max(0.01, min(1.0, float(body.get("top_p", 0.95))))
+    raw_top_k = int(body.get("top_k", 100))
+    top_k = raw_top_k if raw_top_k > 0 else -1
+
+    max_tokens = body.get("max_completion_tokens", body.get("max_tokens", 1024))
+    max_tokens = max(1, min(16384, int(max_tokens)))
+
+    template_kwargs = body.get("chat_template_kwargs") or {}
+    thinking = bool(
+        body.get("thinking", body.get("enable_thinking", template_kwargs.get("enable_thinking", False)))
+    )
+
+    has_video = any(
+        isinstance(msg.get("content"), list)
+        and any(isinstance(p, dict) and p.get("type") == "video_url" for p in msg["content"])
+        for msg in messages
+    )
+    if body.get("downsample_mode") in (None, "auto"):
+        downsample_mode = "16x" if has_video else "4x"
+    else:
+        downsample_mode = str(body["downsample_mode"])
+    mm_processor_kwargs = {"downsample_mode": downsample_mode}
+    if body.get("max_slice_nums") is not None:
+        mm_processor_kwargs["max_slice_nums"] = max(1, min(64, int(body["max_slice_nums"])))
+
+    stream = bool(body.get("stream", False))
+    payload: dict = {
+        "model": model,
+        "messages": direct_messages(messages),
+        "stream": stream,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "chat_template_kwargs": {"enable_thinking": thinking},
+        "mm_processor_kwargs": mm_processor_kwargs,
+    }
+    if stream and (body.get("stream_options") or {}).get("include_usage"):
+        payload["stream_options"] = {"include_usage": True}
+
+    tools, tool_choice = normalize_tools(body.get("tools"), body.get("tool_choice", "auto"))
+    if tools:
+        names = {tool["function"]["name"] for tool in tools}
+        payload["tools"] = tools
+        payload["tool_choice"] = direct_tool_choice(tool_choice, names)
+
+    if os.environ.get("PROXY_DEBUG") == "1":
+        print(
+            f"[debug] direct model={model} stream={stream} temp={temperature} top_p={top_p} "
+            f"top_k={top_k} max_tokens={max_tokens} thinking={thinking} "
+            f"tools={len(tools or [])} messages={len(payload['messages'])} downsample={downsample_mode}",
+            flush=True,
+        )
+    return payload, model
+
+
+def upstream_chat_request(payload: dict) -> Any:
+    """POST one request to the direct OpenAI-compatible upstream."""
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "hf-space-openai-proxy/1.0",
+        "Authorization": f"Bearer {CONFIG['upstream_key']}",
+    }
+    if payload.get("stream"):
+        headers["Accept"] = "text/event-stream"
+    req = urllib.request.Request(
+        f"{CONFIG['upstream'].rstrip('/')}/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        return urllib.request.urlopen(req, timeout=CONFIG["timeout"])
+    except urllib.error.HTTPError as exc:
+        raise UpstreamHTTPError(exc.code, exc.read().decode(errors="replace")) from exc
+
+
+def upstream_error_payload(exc: UpstreamHTTPError) -> dict:
+    """Shape an upstream HTTP error body into an OpenAI-style error response."""
+    try:
+        parsed = json.loads(exc.body_text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), (dict, str)):
+        if isinstance(parsed["error"], dict):
+            return {"error": dict(parsed["error"])}
+        return {"error": {"message": str(parsed["error"])[:2000]}}
+    return {
+        "error": {
+            "message": (exc.body_text or str(exc))[:2000],
+            "type": "upstream_error",
+        }
+    }
+
+
+def adapt_completion(event: dict, model: str) -> dict:
+    """Re-shape one upstream chat.completion into this proxy's response format."""
+    choice = (event.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    adapted: dict = {"role": "assistant", "content": message.get("content") or None}
+    if message.get("reasoning"):
+        adapted["reasoning_content"] = message["reasoning"]
+    calls = direct_tool_calls(message.get("tool_calls"))
+    if calls:
+        adapted["tool_calls"] = calls
+    result = {
+        "id": event.get("id") or completion_id(),
+        "object": "chat.completion",
+        "created": event.get("created") or int(time.time()),
+        "model": event.get("model") or model,
+        "choices": [{
+            "index": 0,
+            "message": adapted,
+            "finish_reason": map_finish(choice.get("finish_reason")),
+        }],
+    }
+    if event.get("usage"):
+        result["usage"] = event["usage"]
+    return result
+
+
+def read_upstream_events(response: Any):
+    """Yield JSON payloads from an upstream SSE stream; stop at [DONE]."""
+    data_lines: list[str] = []
+    for raw in response:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line.startswith("event:"):
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+        elif line == "" and data_lines:
+            payload = "\n".join(data_lines)
+            data_lines = []
+            if payload.strip() == "[DONE]":
+                return
+            try:
+                parsed = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            yield parsed
+
+
+# --------------------------------------------------------------------------
 # OpenAI response helpers
 # --------------------------------------------------------------------------
 
@@ -598,9 +875,83 @@ class Handler(BaseHTTPRequestHandler):
                 ],
             })
         elif self.path.rstrip("/") in ("/health", "/healthz"):
-            self._json(200, {"status": "ok", "space": CONFIG["space"]})
+            payload = {"status": "ok", "mode": "upstream" if CONFIG["upstream"] else "space"}
+            if CONFIG["upstream"]:
+                payload["upstream"] = CONFIG["upstream"]
+            else:
+                payload["space"] = CONFIG["space"]
+            self._json(200, payload)
         else:
             self._error(404, "Not found")
+
+    def _upstream_relay(self, response: Any, model: str, stream: bool, include_usage: bool, cid: str) -> None:
+        created = int(time.time())
+        try:
+            if not stream:
+                with response:
+                    event = json.loads(response.read().decode())
+                self._json(200, adapt_completion(event, model))
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self._cors()
+            self.end_headers()
+            self.close_connection = True
+
+            def send(payload_dict: dict) -> None:
+                self.wfile.write(f"data: {json.dumps(payload_dict, ensure_ascii=False)}\n\n".encode())
+                self.wfile.flush()
+
+            send(chunk(model, cid, {"role": "assistant", "content": ""}))
+
+            usage = None
+            for event in read_upstream_events(response):
+                if event.get("error"):
+                    send({"error": {"message": str(event["error"])[:2000], "type": "upstream_error"}})
+                    return
+                usage = event.get("usage") or usage
+                for choice in event.get("choices") or []:
+                    delta_in = choice.get("delta") or {}
+                    delta: dict = {}
+                    if delta_in.get("content"):
+                        delta["content"] = delta_in["content"]
+                    if delta_in.get("reasoning"):
+                        delta["reasoning_content"] = delta_in["reasoning"]
+                    if delta_in.get("tool_calls"):
+                        delta["tool_calls"] = delta_in["tool_calls"]
+                    if delta or choice.get("finish_reason"):
+                        out = chunk(model, cid, delta, choice.get("finish_reason"))
+                        out["created"] = created
+                        out["choices"][0]["index"] = choice.get("index") or 0
+                        send(out)
+
+            if include_usage and usage:
+                usage_chunk = chunk(model, cid, {}, None)
+                usage_chunk["created"] = created
+                usage_chunk["choices"] = []
+                usage_chunk["usage"] = usage
+                send(usage_chunk)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            try:
+                if stream:
+                    self.wfile.write(
+                        f'data: {json.dumps({"error": {"message": str(exc)[:2000], "type": "upstream_error"}})}\n\n'.encode()
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                else:
+                    self._error(502, str(exc), "upstream_error")
+            except Exception:
+                pass
+        finally:
+            response.close()
 
     def do_POST(self) -> None:
         if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
@@ -615,17 +966,32 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError("Request body must be a JSON object")
-            data, model = build_payload(body)
+            stream = bool(body.get("stream", False))
+            if CONFIG["upstream"]:
+                payload, model = build_direct_payload(body)
+            else:
+                payload, model = build_payload(body)
         except Exception as exc:
             self._error(400, str(exc))
             return
 
-        stream = bool(body.get("stream", False))
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
         cid = completion_id()
 
+        if CONFIG["upstream"]:
+            try:
+                response = upstream_chat_request(payload)
+            except UpstreamHTTPError as exc:
+                self._json(exc.code if 400 <= exc.code < 600 else 502, upstream_error_payload(exc))
+                return
+            except Exception as exc:
+                self._error(502, f"Upstream unavailable: {exc}", "upstream_error")
+                return
+            self._upstream_relay(response, model, stream, include_usage, cid)
+            return
+
         try:
-            response = open_event_stream(data)
+            response = open_event_stream(payload)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:2000]
             self._error(502, f"Space HTTP {exc.code}: {detail}", "upstream_error")
@@ -741,16 +1107,49 @@ def main() -> None:
     parser.add_argument("--api-key", default=None, help="Require this key as Bearer token")
     parser.add_argument("--api-key-file", default=None, help="Read the required key from this file")
     parser.add_argument("--timeout", type=float, default=660.0)
+    parser.add_argument(
+        "--upstream",
+        default=None,
+        metavar="URL",
+        help="Direct mode: OpenAI-compatible upstream base URL, e.g. https://api.modelbest.cn/v1"
+             " (skips the Gradio Space entirely)",
+    )
+    parser.add_argument(
+        "--upstream-key",
+        default=None,
+        help="API key for --upstream (or UPSTREAM_API_KEY / MODELBEST_API_KEY environment variable)",
+    )
+    parser.add_argument("--upstream-key-file", default=None, help="Read the --upstream key from this file")
     args = parser.parse_args()
 
     api_key = args.api_key
     if args.api_key_file:
         api_key = Path(args.api_key_file).read_text(encoding="utf-8").strip()
-    CONFIG.update(space=args.space, timeout=args.timeout, api_key=api_key)
+
+    upstream = args.upstream
+    upstream_key = args.upstream_key
+    if args.upstream_key_file:
+        upstream_key = Path(args.upstream_key_file).read_text(encoding="utf-8").strip()
+    if upstream and not upstream_key:
+        upstream_key = os.environ.get("UPSTREAM_API_KEY") or os.environ.get("MODELBEST_API_KEY")
+    if upstream and not upstream_key:
+        sys.exit(
+            "--upstream needs an API key: pass --upstream-key/--upstream-key-file or set"
+            " UPSTREAM_API_KEY (or MODELBEST_API_KEY)."
+        )
+
+    CONFIG.update(
+        space=args.space,
+        timeout=args.timeout,
+        api_key=api_key,
+        upstream=upstream,
+        upstream_key=upstream_key,
+    )
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
-    print(f"OpenAI-compatible endpoint: http://{args.host}:{args.port}/v1", flush=True)
-    print(f"Upstream Space: {args.space}", flush=True)
+    mode = "direct upstream" if upstream else "HF Space"
+    print(f"OpenAI-compatible endpoint: http://{args.host}:{args.port}/v1  [mode: {mode}]", flush=True)
+    print(f"Upstream: {upstream or args.space}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

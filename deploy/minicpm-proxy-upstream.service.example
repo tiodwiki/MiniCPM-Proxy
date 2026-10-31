@@ -1,0 +1,15 @@
+[Unit]
+Description=MiniCPM OpenAI-compatible proxy (direct ModelBest API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/MiniCPM-Proxy
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 %h/MiniCPM-Proxy/proxy.py --host 127.0.0.1 --port 8010 --api-key-file %h/MiniCPM-Proxy/.api-key --upstream https://api.modelbest.cn/v1 --upstream-key-file %h/MiniCPM-Proxy/.modelbest-key
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
