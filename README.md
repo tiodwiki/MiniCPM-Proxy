@@ -1,25 +1,19 @@
-# OpenAI-compatible proxy for MiniCPM-V 4.7
+# OpenAI-compatible proxy for MiniCPM-V 4.7 (35B-A3B)
 
-That Space (`openbmb/MiniCPM-V-4.7-Demo`) is **not** an OpenAI endpoint and
-does not run the model: it is a Gradio front-end that forwards every request
-to `https://api.modelbest.cn/v1` (ModelBest's OpenAI-compatible API) using an
-API key stored in the Space's secrets.
+Serves **only** `MiniCPM-V-4.7-35B-A3B` — the MoE variant from the official
+model card — through a local OpenAI-compatible endpoint. The 1B variant is
+not exposed: requests that name it (or any unknown/alias model name) are
+routed to 35B-A3B.
 
-As of October 2026 the whole public demo chain is broken: the original Space
-does not boot (`hf-mount` init failure), and its duplicates either run without
-a key or with an OpenBMB-deactivated key that answers:
+The proxy has two upstream modes; **direct mode is the default** (`run.sh`
+selects it automatically):
 
-```text
-Inference API HTTP 401: {"error":{"code":"invalid_api_key","message":"API 密钥无效或已停用","type":"invalid_api_key"}}
-```
-
-`proxy.py` therefore supports two upstream modes and exposes the same local
-OpenAI-compatible endpoints in both:
-
-- **Space mode (default)**: wraps a Space's Gradio API `/predict`.
-- **Direct mode (`--upstream`, recommended)**: skips Spaces entirely and
-  forwards to the official OpenAI-compatible API with your own ModelBest (MAP)
-  API key.
+- **Direct mode (default)**: forwards to the official OpenAI-compatible API
+  (`api.modelbest.cn`) with your own ModelBest (MAP) API key.
+- **Space mode** (`UPSTREAM=""` or omit `--upstream`): wraps a Space's Gradio
+  API `/predict`. Legacy only — as of October 2026 every public demo Space is
+  broken (boot failure or an OpenBMB-deactivated demo key answering
+  `Inference API HTTP 401: invalid_api_key`), so do not use it.
 
 Endpoints:
 
@@ -29,7 +23,7 @@ Endpoints:
 
 Requires Python 3.9+; standard library only, no dependencies.
 
-## Direct mode with your own API key (recommended)
+## Setup (direct mode, default)
 
 Register a MAP key at <https://platform.modelbest.cn> (mainland China console,
 for `api.modelbest.cn`) or <https://platform.modelbest.ai> (international
@@ -38,8 +32,13 @@ console, for `api.modelbest.ai`), then:
 ```bash
 printf 'YOUR_MAP_KEY\n' > .modelbest-key
 chmod 600 .modelbest-key
-./run.sh --upstream https://api.modelbest.cn/v1 --upstream-key-file .modelbest-key
+./run.sh
 ```
+
+`run.sh` automatically uses direct mode against
+`https://api.modelbest.cn/v1` as long as `.modelbest-key` exists (override
+with `UPSTREAM=...` / `UPSTREAM_KEY_FILE=...` environment variables, or pass
+`--upstream` / `--upstream-key` / `--upstream-key-file` explicitly).
 
 The key is also read from the `UPSTREAM_API_KEY` or `MODELBEST_API_KEY`
 environment variable. Restarting is the same as in Space mode, except the
@@ -68,12 +67,13 @@ git clone https://github.com/tiodwiki/MiniCPM-Proxy.git
 cd MiniCPM-Proxy
 printf 'sk-local-%s\n' "$(openssl rand -hex 12)" > .api-key
 chmod 600 .api-key
+printf 'YOUR_MAP_KEY\n' > .modelbest-key   # your ModelBest API key
+chmod 600 .modelbest-key
 ./run.sh
 ```
 
 The proxy listens on `http://127.0.0.1:8010/v1`. To run it permanently, copy
-`deploy/minicpm-proxy.service.example` (Space mode) or
-`deploy/minicpm-proxy-upstream.service.example` (direct mode) to
+`deploy/minicpm-proxy.service.example` to
 `~/.config/systemd/user/minicpm-proxy.service`, adjust the paths, then:
 
 ```bash
@@ -110,10 +110,10 @@ HOST=0.0.0.0 ./run.sh
 Base URL: `http://127.0.0.1:8010/v1`  
 API key: the contents of `.api-key`
 
-Other options: `--space <other-space-url>`, `--upstream <api-base-url>`,
-`--upstream-key <key>`, `--upstream-key-file <path>`, `--timeout <seconds>`,
-`--host`, `--port`. In direct mode the key is also read from
-`UPSTREAM_API_KEY` / `MODELBEST_API_KEY`.
+Other options: `--upstream <api-base-url>`, `--upstream-key <key>`,
+`--upstream-key-file <path>`, `--space <other-space-url>` (Space mode only),
+`--timeout <seconds>`, `--host`, `--port`. In direct mode the upstream key is
+also read from `UPSTREAM_API_KEY` / `MODELBEST_API_KEY`.
 
 ## OpenCode
 
@@ -131,16 +131,6 @@ Add the following provider to `~/.config/opencode/opencode.json`:
         "timeout": 600000
       },
       "models": {
-        "MiniCPM-V-4.7-1B": {
-          "name": "MiniCPM-V 4.7 1B",
-          "capabilities": {
-            "tools": true,
-            "input": ["text", "image"],
-            "output": ["text"]
-          },
-          "limit": { "context": 262144, "output": 16384 },
-          "compatibility": { "reasoningField": "reasoning_content" }
-        },
         "MiniCPM-V-4.7-35B-A3B": {
           "name": "MiniCPM-V 4.7 35B-A3B",
           "capabilities": {
@@ -165,21 +155,21 @@ Add the following provider to `~/.config/opencode/opencode.json`:
 }
 ```
 
-Available models:
+Available model:
 
 ```text
-minicpm/MiniCPM-V-4.7-1B
 minicpm/MiniCPM-V-4.7-35B-A3B
 ```
 
-Select one via `/models` in the TUI, or directly:
+Select it via `/models` in the TUI, or directly:
 
 ```bash
 opencode run --model minicpm/MiniCPM-V-4.7-35B-A3B "Hello"
 ```
 
-Use **35B-A3B** for agent/tool-calling tasks. The 1B model can chat and
-understand images, but its tool calling is not yet reliable.
+35B-A3B is the only model served by this proxy: it handles chat, image
+understanding, and agent/tool-calling tasks. The 1B edge variant is not
+offered (requests naming it are silently routed to 35B-A3B).
 
 The thinking variant (for hard OCR/reasoning) is available via:
 
@@ -202,14 +192,14 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8010/v1", api_key="dummy")
 
 resp = client.chat.completions.create(
-    model="MiniCPM-V-4.7-1B",          # or MiniCPM-V-4.7-35B-A3B
+    model="MiniCPM-V-4.7-35B-A3B",
     messages=[{"role": "user", "content": "Hello, introduce yourself briefly."}],
 )
 print(resp.choices[0].message.content)
 
 # Streaming
 stream = client.chat.completions.create(
-    model="MiniCPM-V-4.7-1B",
+    model="MiniCPM-V-4.7-35B-A3B",
     messages=[{"role": "user", "content": "Count from 1 to 5."}],
     stream=True,
 )
@@ -221,7 +211,7 @@ for chunk in stream:
 
 ```python
 resp = client.chat.completions.create(
-    model="MiniCPM-V-4.7-1B",
+    model="MiniCPM-V-4.7-35B-A3B",
     messages=[{
         "role": "user",
         "content": [
@@ -241,15 +231,15 @@ conversation, and it cannot be mixed with images).
 Compared with the official recommendations at
 <https://github.com/OpenSQZ/MiniCPM-V-CookBook/blob/main/docs/pages/v4.7/overview.md>:
 
-| Parameter | Official recommendation | Space mode | Direct mode |
+| Parameter | Official recommendation | Space mode | Direct mode (default) |
 |---|---|---|---|
-| Model | 35B-A3B for quality/high throughput; 1B for edge | 35B for tools/agents; 1B available for chat | both, native |
+| Model | 35B-A3B for quality/high throughput; 1B for edge | 35B-A3B only | 35B-A3B only |
 | Context | 256K | 262144 | 262144 |
-| `temperature` | 0.7 | 0.7 (sent by OpenCode) | 0.7 |
-| `top_p` | 0.95 | 0.95 | 0.95 |
-| `top_k` | 100 | 100 | 100 (`0` becomes `-1` upstream) |
-| `repetition_penalty` | 1.03 | Not available through the Space | Send `"repetition_penalty"` in the payload** |
-| `min_p` / `presence_penalty` | 0.0 / 0 | Defaults, not sent | Defaults, not sent |
+| `temperature` | 0.7 | 0.7 default | 0.7 default |
+| `top_p` | 0.95 | 0.95 default | 0.95 default |
+| `top_k` | 100 | 100 default | 100 default (`0` becomes `-1` upstream) |
+| `repetition_penalty` | 1.03 | N/A - not in the Space's 18-input Gradio signature | 1.03 default (sent as `repetition_penalty`) |
+| `min_p` / `presence_penalty` | 0.0 / 0 | N/A (not part of the Space signature) | 0.0 / 0 default (sent when the upstream accepts them) |
 | Thinking | Off for normal answers; on for hard OCR/reasoning | Off by default; `#thinking` variant | Same |
 | `max_slice_nums` | 36 for images, 1 for video | Automatic 36 / 1 | Automatic 36 / 1 |
 | `downsample_mode` | 4x for detail, 16x for efficiency | 4x images, 16x video | 4x images, 16x video |
@@ -257,18 +247,20 @@ Compared with the official recommendations at
 | System role | Natively supported | Merged into the first user turn | Native `system` role |
 | Tool calling | Supported | Supported; tested with 35B | Supported (native passthrough) |
 
-\*\* Direct mode forwards unknown generation OpenAI fields where the upstream
-accepts them.
+Sampling defaults: the proxy sends the official set
+(`temperature=0.7`, `top_p=0.95`, `top_k=100`, `repetition_penalty=1.03`,
+`min_p=0.0`, `presence_penalty=0`) whenever the client does not set a value
+itself, so responses follow the official recommendations out of the box.
 
 Space-mode limitations that direct mode removes: the demo-key quota, the
 4-request concurrency cap, Space sleep/cold start, 64-frame and image-count
-capping, and the missing `system` role. `repetition_penalty` still needs the
-upstream to accept the extra field (undocumented; harmless if ignored).
+capping, and the missing `system` role.
 
 For maximum quality, run the model yourself with vLLM (`vllm serve ...`) or use
-the official API with your own key. The setup machine has no GPU (2 vCPU,
-11 GB RAM), so self-hosting 35B-A3B is unrealistic; the official API is the best
-path, and this Space proxy is a low-cost option for experiments.
+the official API with your own key (which is exactly what this proxy does in
+its default direct mode). The setup machine has no GPU (2 vCPU, 11 GB RAM), so
+self-hosting 35B-A3B is unrealistic; the official API behind the proxy is the
+best path.
 
 ## Things to know
 
@@ -292,8 +284,8 @@ internet without `--api-key`.
 
 ## More production-ready alternatives
 
-1. **Direct mode in this proxy (recommended)** - exactly what `--upstream`
-   does; see above. Alternatively skip the proxy and use the API directly:
+1. **Skip the proxy and use the official API directly** - the proxy's default
+   direct mode is just a stable local endpoint around this:
 
    ```python
    client = OpenAI(
@@ -307,13 +299,13 @@ internet without `--api-key`.
    `LIS_API_KEY`) with your own MAP key. The Space's front-end is fine; only
    its key was missing.
 
-2. **Self-host the 1B model** (requires a GPU):
+2. **Self-host the 35B-A3B model** (requires a GPU):
 
    ```bash
-   transformers serve openbmb/MiniCPM-V-4.7-1B --port 8000 --host 0.0.0.0
+   transformers serve openbmb/MiniCPM-V-4.7-35B-A3B --port 8000 --host 0.0.0.0
    ```
 
-   `transformers serve` is already OpenAI-compatible. For 35B-A3B or production
+   `transformers serve` is already OpenAI-compatible. For production
    performance, use vLLM/SGLang as described in the OpenBMB cookbook.
 
 3. **Fork the Space and add a `/v1/chat/completions` route**  

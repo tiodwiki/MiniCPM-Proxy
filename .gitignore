@@ -4,3 +4,4 @@ __pycache__/
 proxy.pid
 *.log
 .DS_Store
+.modelbest-key

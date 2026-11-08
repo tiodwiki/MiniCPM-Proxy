@@ -42,10 +42,21 @@ from pathlib import Path
 from typing import Any
 
 SPACE_URL = "https://openbmb-minicpm-v-4-7-demo.hf.space"
-MODELS = ("MiniCPM-V-4.7-1B", "MiniCPM-V-4.7-35B-A3B")
+# The proxy only serves the 35B-A3B MoE variant (the 1B edge variant is not exposed).
+MODELS = ("MiniCPM-V-4.7-35B-A3B",)
 DEFAULT_MODEL = "MiniCPM-V-4.7-35B-A3B"
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".webm", ".m4v"}
+
+# Official MiniCPM-V 4.7 recommended instruct-mode sampling parameters
+# (OpenBMB model card: temperature 0.7, top_p 0.95, top_k 100,
+#  min_p 0.0, presence_penalty 0, repetition_penalty 1.03).
+DEFAULT_TEMPERATURE = 0.7
+DEFAULT_TOP_P = 0.95
+DEFAULT_TOP_K = 100
+REPETITION_PENALTY = 1.03
+MIN_P = 0.0
+PRESENCE_PENALTY = 0.0
 
 CONFIG = {
     "space": SPACE_URL,
@@ -354,6 +365,10 @@ def normalize_model(name: Any) -> str:
         "minicpm-v": DEFAULT_MODEL,
         "minicpm-v-4.7": DEFAULT_MODEL,
         "minicpm-v-4.7-demo": DEFAULT_MODEL,
+        "minicpm-v-4.7-35b": DEFAULT_MODEL,
+        "minicpm-v-4.7-35b-a3b": DEFAULT_MODEL,
+        # 1B is no longer served: point those requests at 35B-A3B instead.
+        "minicpm-v-4.7-1b": DEFAULT_MODEL,
     }
     if short.lower() in aliases:
         return aliases[short.lower()]
@@ -406,9 +421,9 @@ def build_payload(body: dict) -> tuple[list, str]:
     model = normalize_model(body.get("model"))
     history, message, files, system_text, trailing_tools = conversation(messages)
 
-    temperature = float(body.get("temperature", 0.7))
-    top_p = float(body.get("top_p", 0.95))
-    top_k = int(body.get("top_k", 100))
+    temperature = float(body.get("temperature", DEFAULT_TEMPERATURE))
+    top_p = float(body.get("top_p", DEFAULT_TOP_P))
+    top_k = int(body.get("top_k", DEFAULT_TOP_K))
     generation_mode = "Greedy" if temperature <= 0 else "Sampling"
 
     max_tokens = body.get("max_completion_tokens", body.get("max_tokens", 1024))
@@ -470,6 +485,9 @@ def build_payload(body: dict) -> tuple[list, str]:
         tool_choice,
         trailing_tools or None,
         model,
+        # The Space's Gradio /predict signature has exactly 18 inputs and no
+        # repetition_penalty parameter, so it cannot be set from here; the
+        # Space forwards with its own upstream defaults.
     ]
     return data, model
 
@@ -639,9 +657,9 @@ def build_direct_payload(body: dict) -> tuple[dict, str]:
         raise ValueError("messages must be a non-empty array")
     model = normalize_model(body.get("model"))
 
-    temperature = max(0.0, min(2.0, float(body.get("temperature", 0.7))))
-    top_p = max(0.01, min(1.0, float(body.get("top_p", 0.95))))
-    raw_top_k = int(body.get("top_k", 100))
+    temperature = max(0.0, min(2.0, float(body.get("temperature", DEFAULT_TEMPERATURE))))
+    top_p = max(0.01, min(1.0, float(body.get("top_p", DEFAULT_TOP_P))))
+    raw_top_k = int(body.get("top_k", DEFAULT_TOP_K))
     top_k = raw_top_k if raw_top_k > 0 else -1
 
     max_tokens = body.get("max_completion_tokens", body.get("max_tokens", 1024))
@@ -665,6 +683,11 @@ def build_direct_payload(body: dict) -> tuple[dict, str]:
     if body.get("max_slice_nums") is not None:
         mm_processor_kwargs["max_slice_nums"] = max(1, min(64, int(body["max_slice_nums"])))
 
+    # Official recommended sampling; the client may override any of them.
+    repetition_penalty = float(body.get("repetition_penalty", REPETITION_PENALTY))
+    min_p = float(body.get("min_p", MIN_P))
+    presence_penalty = float(body.get("presence_penalty", PRESENCE_PENALTY))
+
     stream = bool(body.get("stream", False))
     payload: dict = {
         "model": model,
@@ -674,6 +697,9 @@ def build_direct_payload(body: dict) -> tuple[dict, str]:
         "temperature": temperature,
         "top_p": top_p,
         "top_k": top_k,
+        "repetition_penalty": repetition_penalty,
+        "min_p": min_p,
+        "presence_penalty": presence_penalty,
         "chat_template_kwargs": {"enable_thinking": thinking},
         "mm_processor_kwargs": mm_processor_kwargs,
     }
@@ -689,7 +715,8 @@ def build_direct_payload(body: dict) -> tuple[dict, str]:
     if os.environ.get("PROXY_DEBUG") == "1":
         print(
             f"[debug] direct model={model} stream={stream} temp={temperature} top_p={top_p} "
-            f"top_k={top_k} max_tokens={max_tokens} thinking={thinking} "
+            f"top_k={top_k} rep_penalty={repetition_penalty} min_p={min_p} "
+            f"presence_penalty={presence_penalty} max_tokens={max_tokens} thinking={thinking} "
             f"tools={len(tools or [])} messages={len(payload['messages'])} downsample={downsample_mode}",
             flush=True,
         )
