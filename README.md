@@ -18,19 +18,13 @@ Endpoints:
 
 Python 3.9+, standard library only, no dependencies.
 
-## Two modes
+## How it works
 
-**Space mode (default, no API key needed).** Forwards to the Gradio
-API of the OpenBMB demo Space. The Space carries OpenBMB's own demo
-key, so you do not need to register anything. Limitations: the demo
-key can be deactivated by OpenBMB at any time, the Space caps
-concurrency at 4 requests (excess queues), and the Space sleeps after
-roughly 48 hours without traffic (first request after that is slow).
-
-**Direct mode (optional, your own ModelBest key).** Skips the Space
-and calls the official OpenAI-compatible API directly. Use it when the
-Space is broken or you need more than 4 concurrent requests. See
-[Direct mode](#direct-mode-optional-with-your-own-modelbest-key).
+The proxy forwards each request to the Gradio API of the OpenBMB demo
+Space and translates the answer back into OpenAI Chat Completions
+format. The Space carries OpenBMB's own demo key, so you do not need
+to register anything or hold any key of your own. The proxy only needs
+its local `.api-key` to guard the local endpoint.
 
 ## Installation
 
@@ -151,62 +145,31 @@ The model's official instruct-mode recommendations are
 Visual downsampling follows the same docs: `4x` for images, `16x` for
 video, `max_slice_nums` 36 for images and 1 for video.
 
-How far that reaches depends on the mode:
+| Item | Value |
+|---|---|
+| Model | 35B-A3B only (1B names routed here) |
+| `temperature` / `top_p` / `top_k` | Client value, or 0.7 / 0.95 / 100 |
+| `repetition_penalty`, `min_p`, `presence_penalty` | Not settable: the Space's Gradio `/predict` signature has 18 inputs and none of these is one of them; the Space applies its own upstream defaults |
+| Thinking | Off by default, `#thinking` variant sends `enable_thinking: true` |
+| `system` / `developer` role | Merged into the first user turn (the Space has no system role) |
+| Video frames | Capped at 64 by the Space (`max_frames`) |
 
-| Item | Space mode | Direct mode |
-|---|---|---|
-| Model | 35B-A3B only (1B names routed here) | 35B-A3B only |
-| Context | 262144 | 262144 |
-| `temperature` / `top_p` / `top_k` | Client value, or 0.7 / 0.95 / 100 | Client value, or 0.7 / 0.95 / 100 |
-| `repetition_penalty`, `min_p`, `presence_penalty` | Not settable: the Space's Gradio signature has 18 inputs and none of these is one of them; the Space uses its own upstream defaults | 1.03 / 0.0 / 0.0 by default, client value wins |
-| Thinking | Off by default, `#thinking` variant | Same |
-| `system` / `developer` role | Merged into the first user turn | Native `system` role |
-| Video frames | Capped at 64 by the Space | No client-side cap |
-
-Clients that send their own sampling values are never overridden by
-the proxy; the defaults above only fill the gaps.
-
-## Direct mode (optional, with your own ModelBest key)
-
-Register a key at <https://platform.modelbest.cn> (mainland China
-console, for `api.modelbest.cn`) or
-<https://platform.modelbest.ai> (international console, for
-`api.modelbest.ai`), then:
-
-```bash
-printf 'YOUR_MAP_KEY\n' > .modelbest-key
-chmod 600 .modelbest-key
-./run.sh --upstream https://api.modelbest.cn/v1 --upstream-key-file .modelbest-key
-```
-
-The key is also read from `UPSTREAM_API_KEY` or `MODELBEST_API_KEY`.
-The local endpoint and `.api-key` do not change; OpenCode
-configuration stays the same. For a permanent install, base the
-systemd unit on
-`deploy/minicpm-proxy-upstream.service.example`.
-
-Direct mode is also what you get if you skip the proxy entirely:
-
-```python
-client = OpenAI(
-    base_url="https://api.modelbest.cn/v1",
-    api_key="YOUR_API_KEY",
-)
-```
-
-The proxy still earns its keep as a stable local endpoint, as model
-aliasing (1B names resolve to 35B-A3B), and as the
-`reasoning` to `reasoning_content` field rename that clients expect.
+Clients that send their own sampling values are never overridden;
+the defaults above only fill the gaps.
 
 ## Known limitations
 
-- **Space mode depends on OpenBMB's demo key.** It was deactivated
-  once in the past (requests then returned
+- **Depends on OpenBMB's demo key**, which can be deactivated at any
+  time. It was deactivated once in the past (requests then returned
   `Inference API HTTP 401: invalid_api_key`). If that happens again,
-  switch to direct mode with your own key.
-- **Space mode caps concurrency at 4 requests**; excess requests
-  queue. There is also a 100 MB upload limit per media file and a
-  64-frame video cap.
+  the fix is to point your OpenAI client straight at the official API
+  with your own ModelBest key (registered at
+  <https://platform.modelbest.cn> or
+  <https://platform.modelbest.ai>), `base_url=https://api.modelbest.cn/v1`.
+  The proxy then has no further role.
+- **Caps concurrency at 4 requests** on the Space side; excess
+  requests queue. There is also a 100 MB upload limit per media file
+  and a 64-frame video cap.
 - The Space sleeps after roughly 48 hours without traffic. The first
   request after a sleep is slow; the Space wakes on request.
 - `stop`, `n`, `response_format`/JSON schema, and `logprobs` are not

@@ -1,5 +1,5 @@
 [Unit]
-Description=MiniCPM OpenAI-compatible proxy (35B-A3B, direct ModelBest API)
+Description=MiniCPM OpenAI-compatible proxy (35B-A3B, HF Space)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/hf-space-openai-proxy
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/python3 %h/hf-space-openai-proxy/proxy.py --host 127.0.0.1 --port 8010 --api-key-file %h/hf-space-openai-proxy/.api-key --upstream https://api.modelbest.cn/v1 --upstream-key-file %h/hf-space-openai-proxy/.modelbest-key
+ExecStart=/usr/bin/python3 %h/hf-space-openai-proxy/proxy.py --host 127.0.0.1 --port 8010 --api-key-file %h/hf-space-openai-proxy/.api-key
 Restart=always
 RestartSec=3
 
