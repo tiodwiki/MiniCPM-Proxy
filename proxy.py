@@ -20,11 +20,14 @@ import hashlib
 import hmac
 import http.client
 import ipaddress
+import io
 import json
 import mimetypes
 import os
+import queue
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -69,6 +72,83 @@ _MEDIA_CACHE: dict[str, tuple[float, dict]] = {}
 _CACHE_LOCK = threading.Lock()
 _REQUEST_SLOTS = threading.BoundedSemaphore(MAX_ACTIVE_REQUESTS)
 
+# Keep-alive pool: one HTTPSConnection per Space, reused across requests and
+# across the predict -> SSE pair. Opening a fresh TLS connection to the Space
+# costs ~0.6 s; the demo Space honors keep-alive and sends EOF after the final
+# SSE event, so a fully drained connection can be returned to the pool.
+POOL_SIZE = 4
+POOL_IDLE_TIMEOUT = 60.0
+_POOL_LOCK = threading.Lock()
+_POOLS: dict[str, "ConnectionPool"] = {}
+_SSL_CONTEXT = ssl.create_default_context()
+
+
+class ConnectionPool:
+    """A small pool of keep-alive HTTPS connections to one Space host."""
+
+    def __init__(self, base: str, timeout: float) -> None:
+        parsed = urllib.parse.urlsplit(base)
+        self._host = parsed.hostname
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._timeout = timeout
+        self._idle: "queue.Queue[http.client.HTTPSConnection]" = queue.Queue()
+        self._created = 0
+
+    def _connect(self) -> http.client.HTTPSConnection:
+        conn = http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout,
+                                           context=_SSL_CONTEXT)
+        self._created += 1
+        return conn
+
+    def _prune(self) -> None:
+        # Drop idle connections that were not used within the idle timeout.
+        now = time.monotonic()
+        rest: list = []
+        while not self._idle.empty():
+            conn = self._idle.get_nowait()
+            if now - conn._used < POOL_IDLE_TIMEOUT:
+                rest.append(conn)
+        for conn in rest:
+            self._idle.put_nowait(conn)
+
+    def acquire(self) -> http.client.HTTPSConnection:
+        with _POOL_LOCK:
+            self._prune()
+        while True:
+            try:
+                return self._idle.get_nowait()
+            except queue.Empty:
+                pass
+            # No idle slot; open one new connection. Cap total connections so
+            # a burst of requests cannot open unbounded sockets.
+            with _POOL_LOCK:
+                if self._created < POOL_SIZE:
+                    return self._connect()
+            # Allowed cap reached: wait for a connection to be returned.
+            time.sleep(0.05)
+
+    def release(self, conn: http.client.HTTPSConnection) -> None:
+        conn._used = time.monotonic()
+        with _POOL_LOCK:
+            self._idle.put_nowait(conn)
+
+    def close_all(self) -> None:
+        while not self._idle.empty():
+            conn = self._idle.get_nowait()
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _pool_for(base: str) -> ConnectionPool:
+    with _POOL_LOCK:
+        pool = _POOLS.get(base)
+        if pool is None:
+            pool = ConnectionPool(base, CONFIG["timeout"])
+            _POOLS[base] = pool
+        return pool
+
 
 def clear_stale_uploads(message: str) -> None:
     """A Space restart invalidates uploaded paths; re-upload on the next try."""
@@ -83,20 +163,40 @@ def space_api(path: str) -> str:
 
 
 def _http_json(url: str, payload: dict | None = None) -> Any:
+    """POST JSON to a gradio_api URL over a pooled keep-alive connection."""
     data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json", "User-Agent": "hf-space-openai-proxy/1.0"},
-    )
-    with urllib.request.urlopen(req, timeout=CONFIG["timeout"]) as resp:
+    pool = _pool_for(CONFIG["space"])
+    conn = pool.acquire()
+    try:
+        conn.request("POST", url, body=data, headers={
+            "Content-Type": "application/json",
+            "User-Agent": "hf-space-openai-proxy/1.0",
+            "Accept": "application/json",
+        })
+        resp = conn.getresponse()
         raw = resp.read(MAX_JSON_BYTES + 1)
         if len(raw) > MAX_JSON_BYTES:
             raise RuntimeError("Space response is too large")
+        if not 200 <= resp.status < 300:
+            # Surface a urllib-style error so the existing retry/error mapping
+            # handles status codes exactly as before. The connection is still
+            # drained and therefore reusable.
+            detail = raw.decode(errors="replace")
+            raise urllib.error.HTTPError(url, resp.status, detail[:300], resp.headers,
+                                         io.BytesIO(detail.encode()))
         try:
-            return json.loads(raw.decode())
+            parsed = json.loads(raw.decode())
         except ValueError as exc:
             raise RuntimeError(f"Space returned invalid JSON: {exc}") from exc
+    except urllib.error.HTTPError:
+        pool.release(conn)
+        raise
+    except Exception:
+        # An I/O error usually means the connection is dead; drop it.
+        conn.close()
+        raise
+    pool.release(conn)
+    return parsed
 
 
 def upload_bytes(data: bytes, filename: str, mime: str) -> dict:
@@ -120,21 +220,39 @@ def upload_bytes(data: bytes, filename: str, mime: str) -> dict:
     body = head + data + f"\r\n--{boundary}--\r\n".encode()
 
     url = space_api("/upload?upload_id=" + uuid.uuid4().hex)
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "Content-Length": str(len(body)),
-            "User-Agent": "hf-space-openai-proxy/1.0",
-        },
-    )
-    try:
-        with _retrying(lambda: urllib.request.urlopen(req, timeout=CONFIG["timeout"])) as resp:
+    pool = _pool_for(CONFIG["space"])
+
+    def upload_once() -> Any:
+        conn = pool.acquire()
+        try:
+            conn.request("POST", url, body=body, headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(body)),
+                "User-Agent": "hf-space-openai-proxy/1.0",
+            })
+            resp = conn.getresponse()
             raw = resp.read(MAX_JSON_BYTES + 1)
             if len(raw) > MAX_JSON_BYTES:
                 raise RuntimeError("Space upload response is too large")
-            paths = json.loads(raw.decode())
+            if not 200 <= resp.status < 300:
+                detail = raw.decode(errors="replace")
+                raise urllib.error.HTTPError(url, resp.status, detail[:300], resp.headers,
+                                             io.BytesIO(detail.encode()))
+            try:
+                return json.loads(raw.decode())
+            except ValueError as exc:
+                raise RuntimeError(f"Space upload returned invalid JSON: {exc}") from exc
+        except urllib.error.HTTPError:
+            pool.release(conn)
+            raise
+        except Exception:
+            conn.close()
+            raise
+        pool.release(conn)
+        return None
+
+    try:
+        paths = _retrying(upload_once)
     except ValueError as exc:
         raise RuntimeError(f"Space upload returned invalid JSON: {exc}") from exc
 
@@ -686,7 +804,9 @@ def _retrying(call: Any, attempts: int = RETRY_ATTEMPTS) -> Any:
             if exc.code not in RETRYABLE_STATUS or attempt == attempts - 1:
                 raise
             exc.close()
-        except (urllib.error.URLError, ConnectionError) as exc:
+        except (urllib.error.URLError, ConnectionError, http.client.HTTPException) as exc:
+            # HTTPException covers BadStatusLine/RemoteDisconnected, which a
+            # pooled connection can raise when the server closed it while idle.
             if isinstance(getattr(exc, "reason", None), TimeoutError) or attempt == attempts - 1:
                 raise
         except TimeoutError:
@@ -696,17 +816,80 @@ def _retrying(call: Any, attempts: int = RETRY_ATTEMPTS) -> Any:
     raise RuntimeError("unreachable")
 
 
-def open_event_stream(data: list) -> Any:
-    """Submit a prediction and return the SSE response object."""
+class _PooledSSE:
+    """Iterable wrapper over a pooled SSE connection; draining it releases the
+    connection back to the pool."""
+
+    def __init__(self, conn: http.client.HTTPSConnection, response, pool: ConnectionPool) -> None:
+        self._conn = conn
+        self._resp = response
+        self._pool = pool
+        self._closed = False
+
+    def __iter__(self) -> "_PooledSSE":
+        return self
+
+    def __next__(self) -> bytes:
+        line = self._resp.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        sock = self._conn.sock
+        try:
+            # The Space closes the stream right after the final event, so this
+            # drain is fast; it leaves the connection reusable. Bound the drain
+            # so a stuck upstream stream cannot pin the connection forever, and
+            # restore the original timeout afterwards.
+            old_timeout = sock.gettimeout() if sock is not None else None
+            if sock is not None:
+                sock.settimeout(5.0)
+            try:
+                self._resp.read()
+            finally:
+                if sock is not None:
+                    sock.settimeout(old_timeout)
+            self._pool.release(self._conn)
+        except Exception:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+
+def open_event_stream(data: list) -> "_PooledSSE":
+    """Submit a prediction and return the SSE response on a pooled connection."""
     event = _retrying(lambda: _http_json(space_api("/call/predict"), {"data": data}))
     event_id = event.get("event_id")
     if not event_id:
         raise RuntimeError(f"Space did not return an event_id: {event}")
-    req = urllib.request.Request(
-        space_api(f"/call/predict/{event_id}"),
-        headers={"Accept": "text/event-stream", "User-Agent": "hf-space-openai-proxy/1.0"},
-    )
-    return _retrying(lambda: urllib.request.urlopen(req, timeout=CONFIG["timeout"]))
+    pool = _pool_for(CONFIG["space"])
+
+    def connect():
+        conn = pool.acquire()
+        try:
+            conn.request(
+                "GET",
+                space_api(f"/call/predict/{event_id}"),
+                headers={"Accept": "text/event-stream", "User-Agent": "hf-space-openai-proxy/1.0"},
+            )
+            resp = conn.getresponse()
+            if resp.status != 200:
+                detail = resp.read(2000).decode(errors="replace")
+                target = space_api(f"/call/predict/{event_id}")
+                raise urllib.error.HTTPError(target, resp.status, detail[:300], resp.headers,
+                                             io.BytesIO(detail.encode()))
+            return conn, resp
+        except Exception:
+            conn.close()
+            raise
+
+    conn, resp = _retrying(connect)
+    return _PooledSSE(conn, resp, pool)
 
 
 def read_events(response: Any):

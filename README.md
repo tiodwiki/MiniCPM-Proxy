@@ -28,6 +28,12 @@ format. The Space carries OpenBMB's own demo key, so you do not need
 to register anything or hold any key of your own. The proxy only needs
 its local `.api-key` to guard the local endpoint.
 
+Upstream connections are pooled: the proxy keeps up to 4 keep-alive
+HTTPS connections to the Space and reuses them across requests and
+across the predict/SSE pair of each chat turn, so a new request skips
+the ~0.6 s TLS handshake whenever an idle connection is available.
+Idle connections are dropped after 60 seconds.
+
 ## Installation
 
 ```bash

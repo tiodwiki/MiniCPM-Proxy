@@ -423,5 +423,29 @@ class CliTests(unittest.TestCase):
         self.assertIsNone(proxy.CONFIG["api_key"])
 
 
+class PoolTests(unittest.TestCase):
+    def test_reuses_idle_connection(self) -> None:
+        pool = proxy.ConnectionPool("https://example.com", 10)
+        c1 = pool.acquire()
+        pool.release(c1)
+        c2 = pool.acquire()
+        self.assertIs(c1, c2)
+        self.assertEqual(pool._created, 1)
+
+    def test_caps_total_connections(self) -> None:
+        pool = proxy.ConnectionPool("https://example.com", 10)
+        acquired = [pool.acquire() for _ in range(proxy.POOL_SIZE)]
+        self.assertEqual(pool._created, proxy.POOL_SIZE)
+        for conn in acquired:
+            pool.release(conn)
+
+    def test_close_all_closes_idle(self) -> None:
+        pool = proxy.ConnectionPool("https://example.com", 10)
+        c1 = pool.acquire()
+        pool.release(c1)
+        pool.close_all()
+        self.assertTrue(pool._idle.empty())
+
+
 if __name__ == "__main__":
     unittest.main()
