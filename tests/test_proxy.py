@@ -380,6 +380,26 @@ class ErrorTests(unittest.TestCase):
         self.assertEqual(proxy.space_error(TimeoutError("slow"))[0], 504)
         self.assertEqual(proxy.space_error(urllib.error.URLError("down"))[0], 503)
 
+    def test_space_error_event_mapping(self) -> None:
+        # The Space reports an `error` SSE event; the message text determines
+        # the HTTP status the client sees.
+        self.assertEqual(
+            proxy.space_error(proxy.SpaceError("Inference API HTTP 400: bad input"))[0],
+            400,
+        )
+        self.assertEqual(
+            proxy.space_error(proxy.SpaceError("Model must be one of: ..."))[0],
+            400,
+        )
+        self.assertEqual(
+            proxy.space_error(proxy.SpaceError("queue is full, retry later"))[0],
+            429,
+        )
+        self.assertEqual(
+            proxy.space_error(proxy.SpaceError("internal error"))[0],
+            502,
+        )
+
 
 class CliTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -445,6 +465,29 @@ class PoolTests(unittest.TestCase):
         pool.release(c1)
         pool.close_all()
         self.assertTrue(pool._idle.empty())
+
+    def test_recovers_when_all_connections_go_stale(self) -> None:
+        # Reproduces the deadlock: every pooled connection goes stale (server
+        # closed them while idle), so acquire() must open a fresh one instead
+        # of spinning forever waiting for a release.
+        pool = proxy.ConnectionPool("https://example.com", 10)
+        conns = [pool.acquire() for _ in range(proxy.POOL_SIZE)]
+        for conn in conns:
+            pool.release(conn)
+        for conn in conns:
+            conn.close()  # server closed them while idle
+            conn._used = 0.0  # idle timeout has also elapsed
+        fresh = pool.acquire()
+        self.assertIsNotNone(fresh)
+        self.assertEqual(pool._created, 1)
+
+    def test_discard_frees_a_slot(self) -> None:
+        pool = proxy.ConnectionPool("https://example.com", 10)
+        conn = pool.acquire()
+        pool.discard(conn)
+        self.assertEqual(pool._created, 0)
+        conn2 = pool.acquire()
+        self.assertEqual(pool._created, 1)
 
 
 if __name__ == "__main__":

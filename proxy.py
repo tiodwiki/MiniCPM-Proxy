@@ -26,6 +26,7 @@ import mimetypes
 import os
 import queue
 import re
+import select
 import socket
 import ssl
 import sys
@@ -53,6 +54,9 @@ UPLOAD_CACHE_MAX = 256
 MEDIA_CACHE_TTL = 900.0
 MEDIA_CACHE_MAX = 128
 MAX_ACTIVE_REQUESTS = 8
+# A client that trickles its request body must not hold a proxy slot (and an
+# upstream connection slot) indefinitely; cap the body-read duration.
+BODY_READ_TIMEOUT = 30.0
 RETRY_ATTEMPTS = 6
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp", ".gif"}
@@ -78,7 +82,7 @@ _REQUEST_SLOTS = threading.BoundedSemaphore(MAX_ACTIVE_REQUESTS)
 # SSE event, so a fully drained connection can be returned to the pool.
 POOL_SIZE = 4
 POOL_IDLE_TIMEOUT = 60.0
-_POOL_LOCK = threading.Lock()
+_POOL_LOCK = threading.RLock()
 _POOLS: dict[str, "ConnectionPool"] = {}
 _SSL_CONTEXT = ssl.create_default_context()
 
@@ -93,26 +97,48 @@ class ConnectionPool:
         self._timeout = timeout
         self._idle: "queue.Queue[http.client.HTTPSConnection]" = queue.Queue()
         self._created = 0
+        self._cond = threading.Condition(_POOL_LOCK)
 
     def _connect(self) -> http.client.HTTPSConnection:
         conn = http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout,
                                            context=_SSL_CONTEXT)
-        self._created += 1
+        conn._used = time.monotonic()
+        with self._cond:
+            self._created += 1
         return conn
 
     def _prune(self) -> None:
-        # Drop idle connections that were not used within the idle timeout.
+        # Drop idle connections that were not used within the idle timeout,
+        # or that the server already closed while idle (EOF).
         now = time.monotonic()
         rest: list = []
         while not self._idle.empty():
             conn = self._idle.get_nowait()
-            if now - conn._used < POOL_IDLE_TIMEOUT:
+            stale = now - conn._used >= POOL_IDLE_TIMEOUT
+            if not stale and conn.sock is not None:
+                # Non-blocking liveness probe: if the server closed the
+                # connection while it sat idle, the socket is readable and
+                # yields EOF. A live idle socket is not readable.
+                try:
+                    readable, _, _ = select.select([conn.sock], [], [], 0)
+                    if readable and conn.sock.recv(1, socket.MSG_PEEK) == b"":
+                        stale = True
+                except (BlockingIOError, InterruptedError, OSError):
+                    stale = True
+            if not stale:
                 rest.append(conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                with self._cond:
+                    self._created -= 1
         for conn in rest:
             self._idle.put_nowait(conn)
 
     def acquire(self) -> http.client.HTTPSConnection:
-        with _POOL_LOCK:
+        with self._cond:
             self._prune()
         while True:
             try:
@@ -121,16 +147,29 @@ class ConnectionPool:
                 pass
             # No idle slot; open one new connection. Cap total connections so
             # a burst of requests cannot open unbounded sockets.
-            with _POOL_LOCK:
+            with self._cond:
                 if self._created < POOL_SIZE:
                     return self._connect()
             # Allowed cap reached: wait for a connection to be returned.
-            time.sleep(0.05)
+            with self._cond:
+                self._cond.wait(timeout=5.0)
 
     def release(self, conn: http.client.HTTPSConnection) -> None:
         conn._used = time.monotonic()
-        with _POOL_LOCK:
+        with self._cond:
             self._idle.put_nowait(conn)
+            self._cond.notify()
+
+    def discard(self, conn: http.client.HTTPSConnection) -> None:
+        """Drop a dead connection and free its pool slot so a replacement can
+        be created on the next acquire."""
+        try:
+            conn.close()
+        except Exception:
+            pass
+        with self._cond:
+            self._created = max(0, self._created - 1)
+            self._cond.notify()
 
     def close_all(self) -> None:
         while not self._idle.empty():
@@ -139,6 +178,8 @@ class ConnectionPool:
                 conn.close()
             except Exception:
                 pass
+        with self._cond:
+            self._created = 0
 
 
 def _pool_for(base: str) -> ConnectionPool:
@@ -192,8 +233,9 @@ def _http_json(url: str, payload: dict | None = None) -> Any:
         pool.release(conn)
         raise
     except Exception:
-        # An I/O error usually means the connection is dead; drop it.
-        conn.close()
+        # An I/O error usually means the connection is dead; discard it
+        # so its pool slot is freed for a fresh replacement.
+        pool.discard(conn)
         raise
     pool.release(conn)
     return parsed
@@ -246,7 +288,7 @@ def upload_bytes(data: bytes, filename: str, mime: str) -> dict:
             pool.release(conn)
             raise
         except Exception:
-            conn.close()
+            pool.discard(conn)
             raise
         pool.release(conn)
         return None
@@ -855,10 +897,7 @@ class _PooledSSE:
                     sock.settimeout(old_timeout)
             self._pool.release(self._conn)
         except Exception:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
+            self._pool.discard(self._conn)
 
 
 def open_event_stream(data: list) -> "_PooledSSE":
@@ -885,7 +924,7 @@ def open_event_stream(data: list) -> "_PooledSSE":
                                              io.BytesIO(detail.encode()))
             return conn, resp
         except Exception:
-            conn.close()
+            pool.discard(conn)
             raise
 
     conn, resp = _retrying(connect)
@@ -932,6 +971,14 @@ def snapshot_of(parsed: Any) -> dict | None:
 
 def completion_id() -> str:
     return "chatcmpl-" + uuid.uuid4().hex[:24]
+
+
+class SpaceError(RuntimeError):
+    """The Space reported an `error` SSE event for a predict request."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
 
 
 def map_finish(reason: Any) -> str:
@@ -981,6 +1028,14 @@ def chunk(cid: str, delta: dict, finish: str | None = None) -> dict:
 
 def space_error(exc: Exception) -> tuple[int, str, str]:
     """Map a Space failure to (HTTP status, message, OpenAI error type)."""
+    if isinstance(exc, SpaceError):
+        # The Space reported an `error` SSE event. Invalid requests come back
+        # as 400-class errors; everything else is an upstream failure.
+        if "HTTP 400" in exc.message or "must be one of" in exc.message:
+            return 400, exc.message, "invalid_request_error"
+        if "HTTP 429" in exc.message or "queue" in exc.message.lower():
+            return 429, exc.message, "rate_limit_error"
+        return 502, exc.message, "upstream_error"
     if isinstance(exc, urllib.error.HTTPError):
         try:
             detail = exc.read(2000).decode(errors="replace")
@@ -1120,7 +1175,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self._error(413, f"Request body exceeds {MAX_REQUEST_BYTES} bytes")
                 return
-            body = json.loads(self.rfile.read(length) or b"{}")
+            sock = self.connection
+            old_timeout = sock.gettimeout() if sock is not None else None
+            if sock is not None:
+                sock.settimeout(BODY_READ_TIMEOUT)
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            finally:
+                if sock is not None:
+                    sock.settimeout(old_timeout)
             body_read = True
             if not isinstance(body, dict):
                 raise ValueError("Request body must be a JSON object")
@@ -1161,8 +1224,10 @@ class Handler(BaseHTTPRequestHandler):
                 for event_name, parsed in read_events(response):
                     if event_name == "error":
                         message = str(parsed)[:2000]
+                        if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                            message = parsed["error"][:2000]
                         clear_stale_uploads(message)
-                        raise RuntimeError(message)
+                        raise SpaceError(message)
                     snapshot = snapshot_of(parsed)
                     if snapshot:
                         final = snapshot
@@ -1199,10 +1264,13 @@ class Handler(BaseHTTPRequestHandler):
             for event_name, parsed in read_events(response):
                 if event_name == "error":
                     message = str(parsed)[:2000]
+                    if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                        message = parsed["error"][:2000]
                     clear_stale_uploads(message)
                     detail = message[:500].replace("\r", " ").replace("\n", " ")
-                    sys.stderr.write(f"[proxy] upstream stream error: {detail}\n")
-                    send({"error": {"message": message, "type": "upstream_error"}})
+                    status, _, kind = space_error(SpaceError(message))
+                    sys.stderr.write(f"[proxy] upstream stream error (HTTP {status}): {detail}\n")
+                    send({"error": {"message": message, "type": kind}})
                     stream_failed = True
                     break
                 snapshot = snapshot_of(parsed)
