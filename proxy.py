@@ -103,6 +103,7 @@ class ConnectionPool:
         conn = http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout,
                                            context=_SSL_CONTEXT)
         conn._used = time.monotonic()
+        conn._connected = False  # becomes True on first actual use
         with self._cond:
             self._created += 1
         return conn
@@ -120,11 +121,19 @@ class ConnectionPool:
                 # connection while it sat idle, the socket is readable and
                 # yields EOF. A live idle socket is not readable.
                 try:
-                    readable, _, _ = select.select([conn.sock], [], [], 0)
-                    if readable and conn.sock.recv(1, socket.MSG_PEEK) == b"":
+                    if conn.sock.fileno() < 0:
                         stale = True
-                except (BlockingIOError, InterruptedError, OSError):
+                    else:
+                        readable, _, _ = select.select([conn.sock], [], [], 0)
+                        if readable and conn.sock.recv(1, socket.MSG_PEEK) == b"":
+                            stale = True
+                except (BlockingIOError, InterruptedError, OSError, ValueError):
                     stale = True
+            elif conn.sock is None and conn._connected:
+                # A connection that was connected before but whose socket is
+                # now gone was torn down (server close or reset). Brand-new
+                # lazy connections have sock=None too; those must be kept.
+                stale = True
             if not stale:
                 rest.append(conn)
             else:
@@ -142,7 +151,8 @@ class ConnectionPool:
             self._prune()
         while True:
             try:
-                return self._idle.get_nowait()
+                conn = self._idle.get_nowait()
+                return conn
             except queue.Empty:
                 pass
             # No idle slot; open one new connection. Cap total connections so
@@ -156,6 +166,7 @@ class ConnectionPool:
 
     def release(self, conn: http.client.HTTPSConnection) -> None:
         conn._used = time.monotonic()
+        conn._connected = True
         with self._cond:
             self._idle.put_nowait(conn)
             self._cond.notify()

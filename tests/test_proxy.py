@@ -447,6 +447,7 @@ class PoolTests(unittest.TestCase):
     def test_reuses_idle_connection(self) -> None:
         pool = proxy.ConnectionPool("https://example.com", 10)
         c1 = pool.acquire()
+        c1.connect()
         pool.release(c1)
         c2 = pool.acquire()
         self.assertIs(c1, c2)
@@ -487,6 +488,21 @@ class PoolTests(unittest.TestCase):
         pool.discard(conn)
         self.assertEqual(pool._created, 0)
         conn2 = pool.acquire()
+        self.assertEqual(pool._created, 1)
+
+    def test_prune_drops_used_connections_whose_socket_is_gone(self) -> None:
+        # A connection that was connected, released, then had its socket torn
+        # down (Space restart / idle close) must be pruned and replaced.
+        pool = proxy.ConnectionPool("https://example.com", 10)
+        conns = [pool.acquire() for _ in range(proxy.POOL_SIZE)]
+        for conn in conns:
+            conn.connect()
+            pool.release(conn)
+        for conn in conns:
+            conn.close()  # socket gone, _connected is still True
+        pool._prune()
+        self.assertEqual(pool._created, 0)
+        fresh = pool.acquire()
         self.assertEqual(pool._created, 1)
 
 
