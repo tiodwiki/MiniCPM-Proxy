@@ -7,7 +7,7 @@ endpoint. This translates Chat Completions requests into a call to its
 35B-A3B model is served; the 1B name and short aliases route to it. The
 Space carries OpenBMB's own demo key, so no key of yours is needed.
 
-    python3 proxy.py --port 8010
+    python3 proxy.py --port 8010 --api-key-file .api-key
 
 Standard library only.
 """
@@ -17,10 +17,14 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
+import http.client
+import ipaddress
 import json
 import mimetypes
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -35,12 +39,43 @@ from typing import Any
 SPACE_URL = "https://openbmb-minicpm-v-4-7-demo.hf.space"
 MODEL = "MiniCPM-V-4.7-35B-A3B"
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+# The Space's app.py clamps max_tokens to this value; larger requests are
+# silently reduced upstream, so the proxy advertises the same ceiling.
+MAX_OUTPUT_TOKENS = 16384
+DEFAULT_MAX_TOKENS = MAX_OUTPUT_TOKENS
+MAX_REQUEST_BYTES = 128 * 1024 * 1024
+MAX_JSON_BYTES = 1024 * 1024
+UPLOAD_CACHE_TTL = 3600.0
+UPLOAD_CACHE_MAX = 256
+MEDIA_CACHE_TTL = 900.0
+MEDIA_CACHE_MAX = 128
+MAX_ACTIVE_REQUESTS = 8
+RETRY_ATTEMPTS = 6
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp", ".gif"}
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".webm", ".m4v"}
+MIME_EXTENSIONS = {"video/x-matroska": ".mkv", "image/jpg": ".jpg", "image/pjpeg": ".jpg"}
 
-CONFIG = {"space": SPACE_URL, "timeout": 660.0, "api_key": None}
+CONFIG = {
+    "space": SPACE_URL,
+    "timeout": 660.0,
+    "api_key": None,
+    "default_max_tokens": DEFAULT_MAX_TOKENS,
+    "cors_origin": None,
+}
 
-_UPLOAD_CACHE: dict[str, dict] = {}
+_UPLOAD_CACHE: dict[str, tuple[float, dict]] = {}
+_MEDIA_CACHE: dict[str, tuple[float, dict]] = {}
 _CACHE_LOCK = threading.Lock()
+_REQUEST_SLOTS = threading.BoundedSemaphore(MAX_ACTIVE_REQUESTS)
+
+
+def clear_stale_uploads(message: str) -> None:
+    """A Space restart invalidates uploaded paths; re-upload on the next try."""
+    if "File is unavailable" in message or "upload it again" in message:
+        with _CACHE_LOCK:
+            _UPLOAD_CACHE.clear()
+            _MEDIA_CACHE.clear()
 
 
 def space_api(path: str) -> str:
@@ -55,15 +90,25 @@ def _http_json(url: str, payload: dict | None = None) -> Any:
         headers={"Content-Type": "application/json", "User-Agent": "hf-space-openai-proxy/1.0"},
     )
     with urllib.request.urlopen(req, timeout=CONFIG["timeout"]) as resp:
-        return json.loads(resp.read().decode())
+        raw = resp.read(MAX_JSON_BYTES + 1)
+        if len(raw) > MAX_JSON_BYTES:
+            raise RuntimeError("Space response is too large")
+        try:
+            return json.loads(raw.decode())
+        except ValueError as exc:
+            raise RuntimeError(f"Space returned invalid JSON: {exc}") from exc
 
 
 def upload_bytes(data: bytes, filename: str, mime: str) -> dict:
     """Upload one file to the Space and return a Gradio FileData dict."""
     digest = hashlib.sha256(data).hexdigest()
+    now = time.monotonic()
     with _CACHE_LOCK:
-        if digest in _UPLOAD_CACHE:
-            return _UPLOAD_CACHE[digest]
+        cached = _UPLOAD_CACHE.get(digest)
+        if cached and now - cached[0] < UPLOAD_CACHE_TTL:
+            return cached[1]
+        if cached:
+            _UPLOAD_CACHE.pop(digest, None)
 
     boundary = "----proxy" + uuid.uuid4().hex
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or "upload"
@@ -84,8 +129,14 @@ def upload_bytes(data: bytes, filename: str, mime: str) -> dict:
             "User-Agent": "hf-space-openai-proxy/1.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=CONFIG["timeout"]) as resp:
-        paths = json.loads(resp.read().decode())
+    try:
+        with _retrying(lambda: urllib.request.urlopen(req, timeout=CONFIG["timeout"])) as resp:
+            raw = resp.read(MAX_JSON_BYTES + 1)
+            if len(raw) > MAX_JSON_BYTES:
+                raise RuntimeError("Space upload response is too large")
+            paths = json.loads(raw.decode())
+    except ValueError as exc:
+        raise RuntimeError(f"Space upload returned invalid JSON: {exc}") from exc
 
     if not paths or not isinstance(paths, list):
         raise RuntimeError("Space upload returned no path")
@@ -99,8 +150,72 @@ def upload_bytes(data: bytes, filename: str, mime: str) -> dict:
         "meta": {"_type": "gradio.FileData"},
     }
     with _CACHE_LOCK:
-        _UPLOAD_CACHE[digest] = file_data
+        now = time.monotonic()
+        expired = [key for key, (stamp, _) in _UPLOAD_CACHE.items() if now - stamp >= UPLOAD_CACHE_TTL]
+        for key in expired:
+            _UPLOAD_CACHE.pop(key, None)
+        while len(_UPLOAD_CACHE) >= UPLOAD_CACHE_MAX:
+            _UPLOAD_CACHE.pop(next(iter(_UPLOAD_CACHE)))
+        _UPLOAD_CACHE[digest] = (now, file_data)
     return file_data
+
+
+def media_extension(mime: str, name: str = "") -> str:
+    """Pick the suffix the Space's upload validator will recognize."""
+    ext = mimetypes.guess_extension(mime) or MIME_EXTENSIONS.get(mime, "")
+    if ext in ("", ".bin"):
+        suffix = Path(name).suffix.lower()
+        if suffix in IMAGE_EXTENSIONS or suffix in VIDEO_EXTENSIONS:
+            ext = suffix
+        else:
+            ext = MIME_EXTENSIONS.get(mime, "")
+    return ".jpg" if ext == ".jpe" else (ext or ".bin")
+
+
+def validate_media_url(url: str) -> None:
+    """Reject media URLs that point at non-public addresses (SSRF guard).
+
+    Best effort: the URL is resolved before the request, and every redirect
+    is revalidated. DNS rebinding between the check and the connection is
+    still possible; keep the proxy bound to localhost for untrusted clients.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Media URL must use http or https")
+    if not parsed.hostname:
+        raise ValueError("Media URL must include a host")
+    if parsed.username or parsed.password:
+        raise ValueError("Media URL must not include credentials")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("Media URL has an invalid port") from exc
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Cannot resolve media URL host: {parsed.hostname}") from exc
+    if not infos:
+        raise ValueError(f"Cannot resolve media URL host: {parsed.hostname}")
+    for info in infos:
+        try:
+            address = ipaddress.ip_address(info[4][0])
+        except ValueError as exc:
+            raise ValueError("Media URL resolved to an invalid address") from exc
+        if not address.is_global:
+            raise ValueError("Media URL must resolve to a public IP address")
+
+
+class _MediaRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_media_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# Direct connections only: an environment HTTP proxy could bypass the
+# address checks above by connecting to a private target on our behalf.
+_MEDIA_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _MediaRedirectHandler
+)
 
 
 def load_media(url: str) -> tuple[bytes, str, str]:
@@ -109,37 +224,79 @@ def load_media(url: str) -> tuple[bytes, str, str]:
         match = re.match(r"data:([^;,]*)(;base64)?,(.*)", url, re.S)
         if not match:
             raise ValueError("Invalid data URL")
-        mime = match.group(1) or "application/octet-stream"
+        mime = (match.group(1) or "application/octet-stream").split(";")[0].strip().lower()
+        if not re.fullmatch(r"[\w.+-]+/[\w.+-]+", mime):
+            raise ValueError("Invalid media type in data URL")
         raw = match.group(3)
         data = base64.b64decode(raw) if match.group(2) else urllib.parse.unquote_to_bytes(raw)
-        ext = mimetypes.guess_extension(mime.split(";")[0]) or ".bin"
-        if ext == ".jpe":
-            ext = ".jpg"
-        return data, f"upload-{hashlib.sha256(data).hexdigest()[:12]}{ext}", mime.split(";")[0]
-
-    req = urllib.request.Request(url, headers={"User-Agent": "hf-space-openai-proxy/1.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        length = resp.headers.get("Content-Length")
-        if length and int(length) > MAX_UPLOAD_BYTES:
-            raise ValueError("Media file is larger than 100 MB")
-        data = resp.read(MAX_UPLOAD_BYTES + 1)
         if len(data) > MAX_UPLOAD_BYTES:
             raise ValueError("Media file is larger than 100 MB")
-        mime = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+        ext = media_extension(mime)
+        return data, f"upload-{hashlib.sha256(data).hexdigest()[:12]}{ext}", mime
+
+    validate_media_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": "hf-space-openai-proxy/1.0"})
+    try:
+        with _MEDIA_OPENER.open(req, timeout=120) as resp:
+            length = resp.headers.get("Content-Length")
+            try:
+                declared = int(length) if length else 0
+            except ValueError:
+                declared = 0
+            if declared > MAX_UPLOAD_BYTES:
+                raise ValueError("Media file is larger than 100 MB")
+            data = resp.read(MAX_UPLOAD_BYTES + 1)
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise ValueError("Media file is larger than 100 MB")
+            mime = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if not re.fullmatch(r"[\w.+-]+/[\w.+-]+", mime):
+                mime = ""
+    except ValueError:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"Media URL returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise ValueError(f"Could not fetch media URL: {reason}") from exc
     path = urllib.parse.urlparse(url).path
-    filename = urllib.parse.unquote(path.rsplit("/", 1)[-1]) or "download"
-    if not mimetypes.guess_type(filename)[0] and mime:
-        filename += mimetypes.guess_extension(mime) or ""
+    name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+    guessed = mimetypes.guess_type(name)[0] or ""
+    if not mime or not (mime.startswith("image/") or mime.startswith("video/")):
+        if guessed.startswith(("image/", "video/")):
+            mime = guessed
     if not mime:
-        mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        mime = "application/octet-stream"
+    ext = media_extension(mime, name)
+    filename = f"upload-{hashlib.sha256(data).hexdigest()[:12]}{ext}"
     return data, filename, mime
 
 
 def media_to_file(url: str) -> dict:
+    # Cache the finished FileData, not just the upload: a long history must
+    # not re-download the same URL (or fail if the URL's signature expired).
+    key = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _MEDIA_CACHE.get(key)
+        if cached and now - cached[0] < MEDIA_CACHE_TTL:
+            return cached[1]
+        if cached:
+            _MEDIA_CACHE.pop(key, None)
+
     data, filename, mime = load_media(url)
     if not (mime.startswith("image/") or mime.startswith("video/")):
         raise ValueError(f"Unsupported media type: {mime}")
-    return upload_bytes(data, filename, mime)
+    file_data = upload_bytes(data, filename, mime)
+
+    with _CACHE_LOCK:
+        now = time.monotonic()
+        expired = [k for k, (stamp, _) in _MEDIA_CACHE.items() if now - stamp >= MEDIA_CACHE_TTL]
+        for k in expired:
+            _MEDIA_CACHE.pop(k, None)
+        while len(_MEDIA_CACHE) >= MEDIA_CACHE_MAX:
+            _MEDIA_CACHE.pop(next(iter(_MEDIA_CACHE)))
+        _MEDIA_CACHE[key] = (now, file_data)
+    return file_data
 
 
 def text_of(content: Any) -> str:
@@ -186,9 +343,34 @@ def parse_content(content: Any) -> tuple[str, list[dict]]:
     return "\n".join(t for t in texts if t), files
 
 
+def count_media_parts(messages: list[dict]) -> tuple[int, int]:
+    """Count (media, videos) in user messages before any file is uploaded."""
+    media = 0
+    videos = 0
+    for msg in messages:
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "video_url":
+                media += 1
+                videos += 1
+            elif part.get("type") in ("image_url", "input_image", "image"):
+                media += 1
+    return media, videos
+
+
 def _tool_content(value: Any) -> str:
     if isinstance(value, str):
         return value
+    if isinstance(value, list):
+        text = text_of(value)
+        if text:
+            return text
     if value is None:
         return ""
     return json.dumps(value, ensure_ascii=False)
@@ -206,6 +388,7 @@ def sanitize_tool_events(events: list[dict]) -> list[dict]:
         event = events[index]
         if event.get("role") == "assistant" and event.get("tool_calls"):
             calls = []
+            seen_ids: set[str] = set()
             for call in event["tool_calls"]:
                 if not isinstance(call, dict) or call.get("type") != "function":
                     continue
@@ -213,10 +396,12 @@ def sanitize_tool_events(events: list[dict]) -> list[dict]:
                 call_id = call.get("id")
                 name = function.get("name")
                 arguments = function.get("arguments")
-                if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
+                if (not isinstance(call_id, str) or not call_id or call_id in seen_ids
+                        or not isinstance(name, str) or not name):
                     continue
                 if not isinstance(arguments, str):
                     arguments = json.dumps(arguments or {}, ensure_ascii=False)
+                seen_ids.add(call_id)
                 calls.append({
                     "id": call_id,
                     "type": "function",
@@ -274,7 +459,9 @@ def conversation(messages: list[dict]) -> tuple[list, str, list[dict], str, list
             text, files = parse_content(msg.get("content"))
             new_turn(text, files)
         elif role == "assistant":
-            text, _ = parse_content(msg.get("content"))
+            # Never fetch media from assistant history: only the text matters,
+            # and an uploaded image in a past answer must not be re-sent.
+            text = text_of(msg.get("content"))
             turn = turns[-1] if turns else new_turn()
             if msg.get("tool_calls"):
                 turn["tools"].append({
@@ -282,7 +469,9 @@ def conversation(messages: list[dict]) -> tuple[list, str, list[dict], str, list
                     "content": text or None,
                     "tool_calls": msg["tool_calls"],
                 })
-            if text:
+            elif text:
+                # With tool_calls the text already lives on the tool-call
+                # event; storing it twice would duplicate it in the Space.
                 turn["assistant"] = text
         elif role == "tool":
             turn = turns[-1] if turns else new_turn()
@@ -352,6 +541,9 @@ def normalize_tools(raw_tools: Any, raw_choice: Any) -> tuple[list[dict] | None,
         function = tool.get("function") or {}
         name = function.get("name")
         parameters = function.get("parameters")
+        if parameters is None:
+            # OpenAI makes `parameters` optional; the Space fills in {} too.
+            parameters = {}
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
             continue
         if name in seen or not isinstance(parameters, dict):
@@ -377,14 +569,43 @@ def build_payload(body: dict) -> list:
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty array")
     normalize_model(body.get("model"))  # validate; raises on unknown names
+    if body.get("n") not in (None, 1):
+        raise ValueError("Only n=1 is supported")
+    response_format = body.get("response_format")
+    if response_format is not None:
+        if not isinstance(response_format, dict) or response_format.get("type") not in (None, "text"):
+            raise ValueError("Only response_format {'type': 'text'} is supported")
+    # Validate media shape before conversation() downloads and uploads files.
+    media_count, video_count = count_media_parts(messages)
+    if media_count > 64:
+        raise ValueError("A conversation can contain at most 64 media files")
+    if video_count > 1:
+        raise ValueError("Only one video is supported per request")
+    if video_count and media_count != video_count:
+        raise ValueError("Images and video cannot be mixed in one request")
     history, message, files, system_text, trailing_tools = conversation(messages)
+    if not message and not files and not trailing_tools:
+        raise ValueError("messages must include a user message")
 
     # Official 4.7 instruct-mode sampling defaults; client values always win.
-    temperature = max(0.0, min(2.0, float(body.get("temperature", 0.7))))
-    top_p = max(0.01, min(1.0, float(body.get("top_p", 0.95))))
-    top_k = max(0, min(200, int(body.get("top_k", 100))))
-    max_tokens = body.get("max_completion_tokens", body.get("max_tokens", 1024))
-    max_tokens = max(1, min(16384, int(max_tokens)))
+    temperature = body.get("temperature")
+    temperature = 0.7 if temperature is None else max(0.0, min(2.0, float(temperature)))
+    top_p = body.get("top_p")
+    top_p = 0.95 if top_p is None else max(0.01, min(1.0, float(top_p)))
+    top_k = body.get("top_k")
+    top_k = 100 if top_k is None else max(0, min(200, int(top_k)))
+
+    requested_max_tokens = body.get("max_completion_tokens")
+    if requested_max_tokens is None:
+        requested_max_tokens = body.get("max_tokens")
+    if requested_max_tokens is None:
+        requested_max_tokens = CONFIG["default_max_tokens"]
+    max_tokens = max(1, min(MAX_OUTPUT_TOKENS, int(requested_max_tokens)))
+
+    max_frames = body.get("max_frames")
+    max_frames = 64 if max_frames is None else max(1, min(64, int(max_frames)))
+    beam_width = body.get("beam_width")
+    beam_width = 2 if beam_width is None else max(2, min(8, int(beam_width)))
 
     template_kwargs = body.get("chat_template_kwargs") or {}
     thinking = bool(
@@ -397,18 +618,28 @@ def build_payload(body: dict) -> list:
     for turn in history:
         if len(turn) > 2 and isinstance(turn[2], list):
             all_files.extend(turn[2])
-    has_video = any(
-        str(item.get("mime_type") or "").startswith("video/")
-        or Path(str(item.get("orig_name") or item.get("path") or "")).suffix.lower() in VIDEO_EXTENSIONS
-        for item in all_files
-        if isinstance(item, dict)
-    )
+    if len(all_files) > 64:
+        raise ValueError("A conversation can contain at most 64 media files")
+    videos = [
+        item for item in all_files
+        if isinstance(item, dict) and (
+            str(item.get("mime_type") or "").startswith("video/")
+            or Path(str(item.get("orig_name") or item.get("path") or "")).suffix.lower() in VIDEO_EXTENSIONS
+        )
+    ]
+    if len(videos) > 1:
+        raise ValueError("Only one video is supported per request")
+    if videos and len(videos) != len(all_files):
+        raise ValueError("Images and video cannot be mixed in one request")
+    has_video = bool(videos)
 
     # Official 4.7 guidance: 16x downsample / 1 slice for video, 4x / 36 for images.
     if body.get("downsample_mode") in (None, "auto"):
         downsample_mode = "16x" if has_video else "4x"
     else:
         downsample_mode = str(body["downsample_mode"])
+        if downsample_mode not in ("4x", "16x"):
+            raise ValueError("downsample_mode must be '4x' or '16x'")
     if body.get("max_slice_nums") is None:
         max_slice_nums = 1 if has_video else 36
     else:
@@ -433,10 +664,10 @@ def build_payload(body: dict) -> list:
         temperature,
         top_p,
         top_k,
-        max(1, min(64, int(body.get("max_frames", 64)))),
+        max_frames,
         "Greedy" if temperature <= 0 else "Sampling",
         stream,
-        max(2, min(8, int(body.get("beam_width", 2)))),
+        beam_width,
         downsample_mode,
         max_slice_nums,
         tools,
@@ -446,9 +677,28 @@ def build_payload(body: dict) -> list:
     ]
 
 
+def _retrying(call: Any, attempts: int = RETRY_ATTEMPTS) -> Any:
+    """Retry transient Space failures; timeouts and client errors pass through."""
+    for attempt in range(attempts):
+        try:
+            return call()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRYABLE_STATUS or attempt == attempts - 1:
+                raise
+            exc.close()
+        except (urllib.error.URLError, ConnectionError) as exc:
+            if isinstance(getattr(exc, "reason", None), TimeoutError) or attempt == attempts - 1:
+                raise
+        except TimeoutError:
+            raise
+        # Six attempts over roughly 30 seconds: 2 + 4 + 6 + 8 + 10.
+        time.sleep(2.0 * (attempt + 1))
+    raise RuntimeError("unreachable")
+
+
 def open_event_stream(data: list) -> Any:
     """Submit a prediction and return the SSE response object."""
-    event = _http_json(space_api("/call/predict"), {"data": data})
+    event = _retrying(lambda: _http_json(space_api("/call/predict"), {"data": data}))
     event_id = event.get("event_id")
     if not event_id:
         raise RuntimeError(f"Space did not return an event_id: {event}")
@@ -456,7 +706,7 @@ def open_event_stream(data: list) -> Any:
         space_api(f"/call/predict/{event_id}"),
         headers={"Accept": "text/event-stream", "User-Agent": "hf-space-openai-proxy/1.0"},
     )
-    return urllib.request.urlopen(req, timeout=CONFIG["timeout"])
+    return _retrying(lambda: urllib.request.urlopen(req, timeout=CONFIG["timeout"]))
 
 
 def read_events(response: Any):
@@ -478,6 +728,11 @@ def read_events(response: Any):
                 continue
             yield event_name, parsed
             event_name = "message"
+    if data_lines:
+        try:
+            yield event_name, json.loads("\n".join(data_lines))
+        except json.JSONDecodeError:
+            pass
 
 
 def snapshot_of(parsed: Any) -> dict | None:
@@ -506,6 +761,11 @@ def build_completion(snapshot: dict) -> dict:
         message["reasoning_content"] = snapshot["reasoning"]
     if snapshot.get("tool_calls"):
         message["tool_calls"] = snapshot["tool_calls"]
+    finish = map_finish(snapshot.get("finish_reason"))
+    if snapshot.get("tool_calls") and finish == "stop":
+        # The Space reports "stop" even for tool calls; OpenAI clients
+        # branch on "tool_calls" to decide whether to execute them.
+        finish = "tool_calls"
     result = {
         "id": completion_id(),
         "object": "chat.completion",
@@ -514,7 +774,7 @@ def build_completion(snapshot: dict) -> dict:
         "choices": [{
             "index": 0,
             "message": message,
-            "finish_reason": map_finish(snapshot.get("finish_reason")),
+            "finish_reason": finish,
         }],
     }
     if snapshot.get("usage"):
@@ -536,15 +796,58 @@ def chunk(cid: str, delta: dict, finish: str | None = None) -> dict:
 # HTTP server
 # --------------------------------------------------------------------------
 
+def space_error(exc: Exception) -> tuple[int, str, str]:
+    """Map a Space failure to (HTTP status, message, OpenAI error type)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            detail = exc.read(2000).decode(errors="replace")
+        except Exception:
+            detail = str(exc)
+        finally:
+            exc.close()
+        clear_stale_uploads(detail)
+        if exc.code == 429:
+            return 429, f"Space queue is full (HTTP 429): {detail}", "rate_limit_error"
+        if exc.code in (401, 403):
+            return 502, f"Space authorization failed (HTTP {exc.code}): {detail}", "upstream_error"
+        if exc.code in (408, 504):
+            return 504, f"Space timed out (HTTP {exc.code}): {detail}", "upstream_error"
+        if 400 <= exc.code < 500:
+            return 400, f"Space rejected the request (HTTP {exc.code}): {detail}", "invalid_request_error"
+        return 503, f"Space unavailable (HTTP {exc.code}): {detail}", "upstream_error"
+    if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+        return 504, f"Space timed out: {exc}", "upstream_error"
+    if isinstance(exc, urllib.error.URLError):
+        return 503, f"Space unavailable: {exc.reason}", "upstream_error"
+    return 502, f"Space error: {exc}", "upstream_error"
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 120
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write("[proxy] " + fmt % args + "\n")
 
+    def handle(self) -> None:
+        # Idle keep-alive connections hit the socket timeout; that is normal.
+        try:
+            super().handle()
+        except (TimeoutError, ConnectionError):
+            pass
+
     def _cors(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
+        origin = CONFIG["cors_origin"]
+        if not origin:
+            return
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
     def _json(self, status: int, payload: dict) -> None:
@@ -557,13 +860,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _error(self, status: int, message: str, kind: str = "invalid_request_error") -> None:
-        self._json(status, {"error": {"message": message, "type": kind, "code": status}})
+        if status >= 500:
+            detail = message[:500].replace("\r", " ").replace("\n", " ")
+            sys.stderr.write(f"[proxy] {status} {kind}: {detail}\n")
+        self._json(status, {"error": {"message": message, "type": kind, "param": None, "code": None}})
 
     def _authorized(self) -> bool:
         if not CONFIG["api_key"]:
             return True
-        header = self.headers.get("Authorization", "")
-        return header.removeprefix("Bearer ").strip() == CONFIG["api_key"]
+        header = self.headers.get("Authorization", "").strip()
+        supplied = header[7:].strip() if header.lower().startswith("bearer ") else header
+        return hmac.compare_digest(supplied.encode(), CONFIG["api_key"].encode())
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -578,55 +885,111 @@ class Handler(BaseHTTPRequestHandler):
                 "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "openbmb"}],
             })
         elif self.path.rstrip("/") in ("/health", "/healthz"):
-            self._json(200, {"status": "ok", "mode": "space", "space": CONFIG["space"]})
+            self._json(200, {
+                "status": "ok",
+                "mode": "space",
+                "space": CONFIG["space"],
+                "model": MODEL,
+                "default_max_tokens": CONFIG["default_max_tokens"],
+                "auth": "required" if CONFIG["api_key"] else "disabled",
+                "cors_origin": CONFIG["cors_origin"],
+            })
         else:
             self._error(404, "Not found")
 
     def do_POST(self) -> None:
         if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
+            self.close_connection = True
             self._error(404, "Not found")
             return
         if not self._authorized():
+            # The body has not been read; close instead of parsing it as a
+            # new request on a keep-alive connection.
+            self.close_connection = True
             self._error(401, "Invalid API key", "authentication_error")
             return
-
+        if not _REQUEST_SLOTS.acquire(blocking=False):
+            self.close_connection = True
+            self._error(429, "Proxy is busy; retry shortly", "rate_limit_error")
+            return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            self._handle_post()
+        finally:
+            _REQUEST_SLOTS.release()
+
+    def _handle_post(self) -> None:
+        body_read = False
+        try:
+            if self.headers.get("Transfer-Encoding"):
+                # BaseHTTPRequestHandler does not decode chunked bodies.
+                self.close_connection = True
+                raise ValueError("Chunked request bodies are not supported")
+            lengths = self.headers.get_all("Content-Length") or []
+            if len(lengths) != 1:
+                self.close_connection = True
+                raise ValueError("Exactly one Content-Length header is required")
+            length = int(lengths[0])
+            if length < 0:
+                self.close_connection = True
+                raise ValueError("Invalid Content-Length")
+            if length > MAX_REQUEST_BYTES:
+                # The body is not read, so the connection cannot be reused.
+                self.close_connection = True
+                self._error(413, f"Request body exceeds {MAX_REQUEST_BYTES} bytes")
+                return
             body = json.loads(self.rfile.read(length) or b"{}")
+            body_read = True
             if not isinstance(body, dict):
                 raise ValueError("Request body must be a JSON object")
             data = build_payload(body)
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if not body_read:
+                self.close_connection = True
+            status, message, kind = space_error(exc)
+            self._error(status, message, kind)
+            return
+        except RuntimeError as exc:
+            if not body_read:
+                self.close_connection = True
+            self._error(502, f"Space error: {exc}", "upstream_error")
+            return
         except Exception as exc:
+            if not body_read:
+                self.close_connection = True
             self._error(400, str(exc))
             return
 
         stream = bool(body.get("stream", False))
-        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+        stream_options = body.get("stream_options")
+        include_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
         cid = completion_id()
 
         try:
             response = open_event_stream(data)
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:2000]
-            self._error(502, f"Space HTTP {exc.code}: {detail}", "upstream_error")
-            return
         except Exception as exc:
-            self._error(502, f"Space unavailable: {exc}", "upstream_error")
+            status, message, kind = space_error(exc)
+            self._error(status, message, kind)
             return
 
         try:
             if not stream:
                 final = None
+                completed = False
                 for event_name, parsed in read_events(response):
                     if event_name == "error":
-                        raise RuntimeError(str(parsed)[:2000])
+                        message = str(parsed)[:2000]
+                        clear_stale_uploads(message)
+                        raise RuntimeError(message)
                     snapshot = snapshot_of(parsed)
                     if snapshot:
                         final = snapshot
                     if event_name == "complete":
+                        completed = True
                         break
                 if final is None:
                     raise RuntimeError("Space returned no result")
+                if not completed:
+                    raise RuntimeError("Space stream ended before completion")
                 self._json(200, build_completion(final))
                 return
 
@@ -647,10 +1010,17 @@ class Handler(BaseHTTPRequestHandler):
             prev_content = ""
             prev_reasoning = ""
             final = None
+            completed = False
+            stream_failed = False
             buffered_tool_calls: list | None = None
             for event_name, parsed in read_events(response):
                 if event_name == "error":
-                    send({"error": {"message": str(parsed)[:2000], "type": "upstream_error"}})
+                    message = str(parsed)[:2000]
+                    clear_stale_uploads(message)
+                    detail = message[:500].replace("\r", " ").replace("\n", " ")
+                    sys.stderr.write(f"[proxy] upstream stream error: {detail}\n")
+                    send({"error": {"message": message, "type": "upstream_error"}})
+                    stream_failed = True
                     break
                 snapshot = snapshot_of(parsed)
                 if not snapshot:
@@ -674,7 +1044,18 @@ class Handler(BaseHTTPRequestHandler):
                 if delta:
                     send(chunk(cid, delta))
                 if event_name == "complete":
+                    completed = True
                     break
+
+            if stream_failed:
+                # Terminate the SSE stream without a success finish_reason.
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if final is None:
+                raise RuntimeError("Space returned no result")
+            if not completed:
+                raise RuntimeError("Space stream ended before completion")
 
             if buffered_tool_calls:
                 send(chunk(cid, {"tool_calls": [
@@ -697,13 +1078,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             try:
                 if stream:
+                    detail = str(exc)[:500].replace("\r", " ").replace("\n", " ")
+                    sys.stderr.write(f"[proxy] stream error: {detail}\n")
                     self.wfile.write(
                         f'data: {json.dumps({"error": {"message": str(exc)[:2000], "type": "upstream_error"}})}\n\n'.encode()
                     )
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 else:
-                    self._error(502, str(exc), "upstream_error")
+                    status, message, kind = space_error(exc)
+                    self._error(status, message, kind)
             except Exception:
                 pass
         finally:
@@ -717,18 +1101,65 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8010)
     parser.add_argument("--api-key", default=None, help="Require this key as Bearer token")
     parser.add_argument("--api-key-file", default=None, help="Read the required key from this file")
+    parser.add_argument(
+        "--allow-no-auth",
+        action="store_true",
+        help="Run without authentication; only for a trusted local machine",
+    )
+    parser.add_argument(
+        "--cors-origin",
+        default=None,
+        help="Allow browser CORS from this origin, e.g. http://localhost:3000",
+    )
     parser.add_argument("--timeout", type=float, default=660.0)
+    parser.add_argument(
+        "--default-max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"max_tokens used when the client omits it (1-{MAX_OUTPUT_TOKENS}, default {DEFAULT_MAX_TOKENS})",
+    )
     args = parser.parse_args()
 
-    api_key = args.api_key
-    if args.api_key_file:
-        api_key = Path(args.api_key_file).read_text(encoding="utf-8").strip()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
 
-    CONFIG.update(space=args.space, timeout=args.timeout, api_key=api_key)
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.daemon_threads = True
+    api_key = args.api_key
+    if args.api_key_file and not args.allow_no_auth:
+        try:
+            api_key = Path(args.api_key_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            parser.error(f"cannot read {args.api_key_file}: {exc}")
+        if not api_key:
+            parser.error(f"{args.api_key_file} is empty; refusing to run without authentication")
+
+    if args.allow_no_auth:
+        api_key = None
+
+    if not api_key and not args.allow_no_auth:
+        parser.error(
+            "an API key is required; use --api-key/--api-key-file, "
+            "or --allow-no-auth only for a trusted local machine"
+        )
+
+    cors_origin = (args.cors_origin or "").strip() or None
+    if cors_origin and cors_origin != "*":
+        parsed = urllib.parse.urlsplit(cors_origin)
+        if (parsed.scheme not in ("http", "https") or not parsed.netloc
+                or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            parser.error("--cors-origin must be an origin such as https://example.com")
+        cors_origin = f"{parsed.scheme}://{parsed.netloc}"
+
+    CONFIG.update(
+        space=args.space,
+        timeout=args.timeout,
+        api_key=api_key,
+        default_max_tokens=max(1, min(MAX_OUTPUT_TOKENS, args.default_max_tokens)),
+        cors_origin=cors_origin,
+    )
+    server = Server((args.host, args.port), Handler)
     print(f"OpenAI-compatible endpoint: http://{args.host}:{args.port}/v1  [mode: space]", flush=True)
     print(f"Space: {args.space}  (serves {MODEL} only)", flush=True)
+    print(f"Auth: {'required' if api_key else 'disabled'}  CORS: {cors_origin or 'disabled'}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

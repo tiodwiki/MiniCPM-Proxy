@@ -7,16 +7,18 @@ about 3.5B active per token, 256K context). The 1B edge variant is
 not served: any request that names `MiniCPM-V-4.7-1B` is routed to
 35B-A3B, and any other model name returns a 400 error.
 
-Verified on 2026-11-08: the demo Space answers a minimal chat request
-in about 5 seconds.
+Verified on 2026-11-14: a minimal chat request typically takes about
+5–20 seconds depending on the Space queue and cold start. Its own
+`app.py` caps generation at 16,384 tokens, so that is the output ceiling
+for this proxy as well.
 
 Endpoints:
 
 - `GET  /v1/models`
 - `POST /v1/chat/completions` (streaming and non-streaming)
-- `GET  /health` (reports the active mode)
+- `GET  /health` (reports mode, model, auth and CORS state)
 
-Python 3.9+, standard library only, no dependencies.
+Python 3.10+, standard library only, no dependencies.
 
 ## How it works
 
@@ -39,7 +41,14 @@ chmod 600 .api-key
 The proxy listens on `http://127.0.0.1:8010/v1`. The contents of
 `.api-key` are the local API key (it is not a ModelBest or OpenBMB
 key). To expose the proxy to other machines, start it with
-`HOST=0.0.0.0 ./run.sh` and keep the key.
+`HOST=0.0.0.0 ./run.sh` and keep the key. That serves plaintext HTTP,
+so only use it on a trusted network or put a TLS reverse proxy in
+front.
+
+To run without authentication on a trusted single-user machine, pass
+`--allow-no-auth` (for example `./run.sh --allow-no-auth`). Never do
+that on a shared or exposed host. Browser CORS is disabled by default;
+opt in for one origin with `--cors-origin http://localhost:3000`.
 
 For a permanent install, copy `deploy/minicpm-proxy.service.example`
 to `~/.config/systemd/user/minicpm-proxy.service`, adjust the paths,
@@ -56,6 +65,18 @@ systemctl --user restart minicpm-proxy
 journalctl --user -u minicpm-proxy -f
 ```
 
+## Security defaults
+
+- Authentication is required by default. `--allow-no-auth` is the only
+  way to disable it, and it is meant for a trusted local machine.
+- CORS is off until `--cors-origin` names one explicit origin. The
+  wildcard is never enabled implicitly.
+- Media URLs must resolve to public IP addresses, and every redirect is
+  revalidated. Keep the listener on `127.0.0.1` for untrusted clients.
+- Request bodies are capped at 128 MB, media at 100 MB per file, and
+  the proxy handles at most eight chat requests at once; extra requests
+  get a 429 instead of exhausting memory.
+
 ## OpenCode
 
 Add this provider to `~/.config/opencode/opencode.json`:
@@ -69,7 +90,9 @@ Add this provider to `~/.config/opencode/opencode.json`:
       "settings": {
         "baseURL": "http://127.0.0.1:8010/v1",
         "apiKey": "{file:~/MiniCPM-Proxy/.api-key}",
-        "timeout": 600000
+        "headerTimeout": 900000,
+        "chunkTimeout": 900000,
+        "timeout": 900000
       },
       "models": {
         "MiniCPM-V-4.7-35B-A3B": {
@@ -106,15 +129,40 @@ The `#thinking` variant sends `enable_thinking: true`. It adds
 latency and reasoning tokens; use it for hard OCR or reasoning tasks,
 not as the default.
 
+The 900000 ms timeouts sit above the proxy's 660 s upstream idle
+timeout. If you raise one, raise the other to match.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The suite is offline and covers payload construction, tool history,
+SSE parsing, clamps, media safety, retries, and error mapping.
+
+## Errors and retries
+
+The proxy retries transient Space failures (HTTP 429, 500, 502, 503,
+504, and connection errors) up to six times over roughly 30 seconds
+before giving up. Invalid requests return 400, a full Space queue
+returns 429, and upstream failures return 502/503/504 with an
+OpenAI-style error object. A stream that fails mid-answer sends an
+`error` event and stops without a success `finish_reason`.
+
 ## Using from any OpenAI client
 
 Base URL: `http://127.0.0.1:8010/v1`. API key: the contents of
 `.api-key`.
 
 ```python
+from pathlib import Path
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8010/v1", api_key="dummy")
+client = OpenAI(
+    base_url="http://127.0.0.1:8010/v1",
+    api_key=(Path.home() / "MiniCPM-Proxy/.api-key").read_text().strip(),
+)
 
 resp = client.chat.completions.create(
     model="MiniCPM-V-4.7-35B-A3B",
@@ -141,24 +189,34 @@ it cannot be mixed with images in the same request.
 
 The model's official instruct-mode recommendations are
 `temperature=0.7`, `top_p=0.95`, `top_k=100`, `repetition_penalty=1.03`,
-`min_p=0.0`, `presence_penalty=0.0`, with thinking off by default.
-Visual downsampling follows the same docs: `4x` for images, `16x` for
-video, `max_slice_nums` 36 for images and 1 for video.
+`min_p=0.0`, `presence_penalty=0.0`, with thinking off by default. The
+Space's own `top_p` default is 0.8; the proxy fills the model-card
+value 0.95 unless the client sends one. Visual downsampling: the docs
+default to `16x`, and `4x` is the finer-detail setting, so the proxy
+uses `4x` for images and `16x` for video, with `max_slice_nums` 36 for
+images and 1 for video.
 
 | Item | Value |
 |---|---|
 | Model | 35B-A3B only (1B names routed here) |
 | `temperature` / `top_p` / `top_k` | Client value, or 0.7 / 0.95 / 100 |
-| `repetition_penalty`, `min_p`, `presence_penalty` | Not settable: the Space's Gradio `/predict` signature has 18 inputs and none of these is one of them; the Space applies its own upstream defaults |
+| `repetition_penalty`, `min_p`, `presence_penalty` | Not settable: the Space's Gradio `/predict` signature has 18 inputs and none of these is one of them; the upstream ModelBest API applies its own defaults |
+| Max output | Client `max_tokens` / `max_completion_tokens`, or 16384 by default; clamped to 16384 (the Space's own hard cap) |
 | Thinking | Off by default, `#thinking` variant sends `enable_thinking: true` |
 | `system` / `developer` role | Merged into the first user turn (the Space has no system role) |
-| Video frames | Capped at 64 by the Space (`max_frames`) |
+| Video frames | Capped at 64 by the Space (`max_frames`); the docs default is 128 |
 
 Clients that send their own sampling values are never overridden;
-the defaults above only fill the gaps.
+the defaults above only fill the gaps. To use a lower default for
+clients that omit `max_tokens`, start the proxy with
+`--default-max-tokens 4096`.
 
 ## Known limitations
 
+- **Output is capped at 16,384 tokens by the Space.** The cap is in
+  the Space's `app.py` (`max_tokens` is clamped to 16384), not in this
+  proxy, so a larger client value cannot lift it. To generate more,
+  use the official API with your own ModelBest key or self-host.
 - **Depends on OpenBMB's demo key**, which can be deactivated at any
   time. It was deactivated once in the past (requests then returned
   `Inference API HTTP 401: invalid_api_key`). If that happens again,
@@ -168,12 +226,22 @@ the defaults above only fill the gaps.
   <https://platform.modelbest.ai>), `base_url=https://api.modelbest.cn/v1`.
   The proxy then has no further role.
 - **Caps concurrency at 4 requests** on the Space side; excess
-  requests queue. There is also a 100 MB upload limit per media file
-  and a 64-frame video cap.
+  requests queue. There is also a 100 MB upload limit per media file,
+  a 64-frame video cap, and a 64-media-file cap per conversation.
+- The proxy accepts at most 128 MB of request body and fetches media
+  URLs itself. URLs must resolve to public IP addresses and redirects
+  are revalidated, but DNS rebinding remains a residual risk; keep the
+  proxy bound to `127.0.0.1` unless you trust every client. Downloaded
+  media is cached for 15 minutes (at most 128 URLs) and uploaded media
+  for one hour (at most 256 files). If a Space restart invalidates a
+  cached path, both caches are cleared automatically, so retry the
+  request once.
 - The Space sleeps after roughly 48 hours without traffic. The first
-  request after a sleep is slow; the Space wakes on request.
-- `stop`, `n`, `response_format`/JSON schema, and `logprobs` are not
-  supported by the Space and are not passed through.
+  request after a sleep can take tens of seconds; the proxy retries for
+  about 30 seconds before reporting an upstream error.
+- `stop`, `logprobs`, and `n > 1` are not supported by the Space and are
+  ignored or rejected as appropriate. Non-text `response_format` modes
+  (JSON object/schema) return 400 instead of silently producing prose.
 
 ## Running the model yourself
 
