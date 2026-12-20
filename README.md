@@ -7,10 +7,10 @@ about 3.5B active per token, 256K context). The 1B edge variant is
 not served: any request that names `MiniCPM-V-4.7-1B` is routed to
 35B-A3B, and any other model name returns a 400 error.
 
-Verified on 2026-11-14: a minimal chat request typically takes about
-5–20 seconds depending on the Space queue and cold start. Its own
-`app.py` caps generation at 16,384 tokens, so that is the output ceiling
-for this proxy as well.
+Verified on 2026-12-20: a minimal chat request on a warm Space takes
+roughly 2–6 seconds; queueing and cold starts can add tens of seconds.
+Its own `app.py` caps generation at 16,384 tokens, so that is the
+output ceiling for this proxy as well.
 
 Endpoints:
 
@@ -52,7 +52,9 @@ so only use it on a trusted network or put a TLS reverse proxy in
 front.
 
 To run without authentication on a trusted single-user machine, pass
-`--allow-no-auth` (for example `./run.sh --allow-no-auth`). Never do
+`--allow-no-auth` (for example `./run.sh --allow-no-auth`; `run.sh`
+then omits the key file, and combining `--allow-no-auth` with
+`--api-key`/`--api-key-file` is rejected). Never do
 that on a shared or exposed host. Browser CORS is disabled by default;
 opt in for one origin with `--cors-origin http://localhost:3000`.
 
@@ -78,11 +80,15 @@ journalctl --user -u minicpm-proxy -f
   way to disable it, and it is meant for a trusted local machine.
   When auth is on, `GET /v1/models` requires the key too; `GET /health`
   stays open for probes with a status-only response, and full state
-  (version, pool, caches) requires the key.
+  (version, pool, caches) requires the key. Keys shorter than 16
+  characters, and key files readable by group/other, are refused at
+  startup (the generated key above complies).
 - CORS is off until `--cors-origin` names one explicit origin. The
   wildcard is never enabled implicitly.
-- Media URLs must resolve to public IP addresses, and every redirect is
-  revalidated. Keep the listener on `127.0.0.1` for untrusted clients.
+- Media URLs must use port 80 or 443 and resolve only to public IP
+  addresses (including NAT64/6to4-embedded ones); the fetch dials the
+  validated IP and every redirect is revalidated and re-pinned. Keep
+  the listener on `127.0.0.1` for untrusted clients.
 - Request bodies are capped at 128 MB, media at 100 MB per file and
   128 MB fetched per request. Chat admission is weighted by body size
   (eight 16 MB units; one 128 MB request costs all eight) and extra
@@ -112,7 +118,7 @@ Add this provider to `~/.config/opencode/opencode.json`:
           "name": "MiniCPM-V 4.7 35B-A3B",
           "capabilities": {
             "tools": true,
-            "input": ["text", "image"],
+            "input": ["text", "image", "video"],
             "output": ["text"]
           },
           "limit": { "context": 262144, "output": 16384 },
@@ -168,7 +174,9 @@ POST that may already have reached the Space is not resubmitted.
 Invalid requests return 400, a full Space queue
 returns 429, and upstream failures return 502/503/504 with an
 OpenAI-style error object. A stream that fails mid-answer sends an
-`error` event and stops without a success `finish_reason`.
+`error` event and stops without a success `finish_reason`; an upstream
+error that arrives before any streamed content is returned as the HTTP
+error status instead.
 
 ## Long context
 
@@ -239,13 +247,14 @@ images and 1 for video.
 | Model | 35B-A3B only (1B names routed here) |
 | `temperature` / `top_p` / `top_k` | Client value, or 0.7 / 0.95 / 100 |
 | `repetition_penalty`, `min_p`, `presence_penalty` | Not settable: the Space's Gradio `/predict` signature has 18 inputs and none of these is one of them; the upstream ModelBest API applies its own defaults |
-| Max output | Client `max_tokens` / `max_completion_tokens`, or 16384 by default; clamped to 16384 (the Space's own hard cap) |
+| Max output | Client `max_tokens` / `max_completion_tokens`, or 16384 by default; clamped to 16384 (the Space's own hard cap), and further reduced near the 262,144-token context limit (see Long context) |
 | Thinking | Off by default, `#thinking` variant sends `enable_thinking: true` |
 | `system` / `developer` role | Merged into the first user turn (the Space has no system role) |
 | Video frames | Capped at 64 by the Space (`max_frames`); the docs default is 128 |
 
-Clients that send their own sampling values are never overridden;
-the defaults above only fill the gaps. To use a lower default for
+Clients' sampling values are never overridden; only a requested
+`max_tokens` may be reduced near the context limit. The defaults
+above only fill the gaps. To use a lower default for
 clients that omit `max_tokens`, start the proxy with
 `--default-max-tokens 4096`.
 
@@ -275,9 +284,10 @@ clients that omit `max_tokens`, start the proxy with
   client. Downloaded
   media is cached for 15 minutes (at most 128 URLs) and uploaded media
   for one hour (at most 256 files). If a Space restart invalidates a
-  cached path, both caches are cleared automatically. Non-streaming
-  requests then retry once automatically with fresh uploads; for a
-  streaming request, retry the request once.
+  cached path, both caches are cleared automatically. The request
+  then retries once automatically with fresh uploads (for streaming,
+  when the failure arrives before any content was sent); if a stream
+  fails later than that, retry the request once.
 - The Space sleeps after roughly 48 hours without traffic. The first
   request after a sleep can take tens of seconds; the proxy retries
   with roughly 30 seconds of backoff between attempts before reporting
