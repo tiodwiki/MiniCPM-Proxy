@@ -16,7 +16,7 @@ Endpoints:
 
 - `GET  /v1/models`
 - `POST /v1/chat/completions` (streaming and non-streaming)
-- `GET  /health` (reports mode, model, auth and CORS state)
+- `GET  /health` (status only without a key; full state with one)
 
 Python 3.10+, standard library only, no dependencies.
 
@@ -57,7 +57,8 @@ that on a shared or exposed host. Browser CORS is disabled by default;
 opt in for one origin with `--cors-origin http://localhost:3000`.
 
 For a permanent install, copy `deploy/minicpm-proxy.service.example`
-to `~/.config/systemd/user/minicpm-proxy.service`, adjust the paths,
+to `~/.config/systemd/user/minicpm-proxy.service`, adjust the paths
+(the example assumes the clone lives at `~/MiniCPM-Proxy`),
 then:
 
 ```bash
@@ -75,13 +76,19 @@ journalctl --user -u minicpm-proxy -f
 
 - Authentication is required by default. `--allow-no-auth` is the only
   way to disable it, and it is meant for a trusted local machine.
+  When auth is on, `GET /v1/models` requires the key too; `GET /health`
+  stays open for probes with a status-only response, and full state
+  (version, pool, caches) requires the key.
 - CORS is off until `--cors-origin` names one explicit origin. The
   wildcard is never enabled implicitly.
 - Media URLs must resolve to public IP addresses, and every redirect is
   revalidated. Keep the listener on `127.0.0.1` for untrusted clients.
-- Request bodies are capped at 128 MB, media at 100 MB per file, and
-  the proxy handles at most eight chat requests at once; extra requests
-  get a 429 instead of exhausting memory.
+- Request bodies are capped at 128 MB, media at 100 MB per file and
+  128 MB fetched per request. Chat admission is weighted by body size
+  (eight 16 MB units; one 128 MB request costs all eight) and extra
+  requests get a 429 instead of exhausting memory. Four upstream
+  connections run at once; further admitted requests wait up to 120 s
+  for a pooled connection, then fail with a 504.
 
 ## OpenCode
 
@@ -136,7 +143,10 @@ latency and reasoning tokens; use it for hard OCR or reasoning tasks,
 not as the default.
 
 The 900000 ms timeouts sit above the proxy's 660 s upstream idle
-timeout. If you raise one, raise the other to match.
+timeout. That 660 s is a per-operation idle timeout (reset by every
+upstream byte), not a total request deadline, and the Space's own
+ModelBest call times out at 600 s; a very long generation can still
+hit those. If you raise one, raise the other to match.
 
 ## Tests
 
@@ -145,16 +155,38 @@ python3 -m unittest discover -s tests -v
 ```
 
 The suite is offline and covers payload construction, tool history,
-SSE parsing, clamps, media safety, retries, and error mapping.
+SSE parsing, clamps, media safety and fetching, retries, error
+mapping, connection-pool accounting, and the HTTP handler surface.
 
 ## Errors and retries
 
 The proxy retries transient Space failures (HTTP 429, 500, 502, 503,
-504, and connection errors) up to six times over roughly 30 seconds
-before giving up. Invalid requests return 400, a full Space queue
+504, honoring `Retry-After`, and connection errors) for up to six
+attempts; the sleeps between attempts total roughly 30 seconds, while
+each attempt itself can take longer. Timeouts are not retried, and a
+POST that may already have reached the Space is not resubmitted.
+Invalid requests return 400, a full Space queue
 returns 429, and upstream failures return 502/503/504 with an
 OpenAI-style error object. A stream that fails mid-answer sends an
 `error` event and stops without a success `finish_reason`.
+
+## Long context
+
+The upstream server window is 262,144 tokens for prompt plus requested
+output combined. The proxy estimates prompt tokens from the serialized
+payload (bytes/3, plus 2048 per media file, minus a 16,384-token safety
+margin) and reduces the requested `max_tokens` to fit, so the default
+16384 output no longer caps usable prompt at 245,760 tokens. If the
+prompt alone approaches the window, the requested output is clamped to
+a 256-token floor and the upstream context error is returned as a
+clear 400 telling the client to compact.
+
+The upstream safety check also rejects a latest message over roughly
+500 KB. The proxy forwards an oversized latest user message as several
+turns of at most 450 KB (content unchanged), and truncates tool results
+over 200 KB in the middle with a marker. Every chat request is logged
+with `payload_bytes`, estimated prompt tokens and the effective
+`max_tokens`, plus the upstream `prompt_tokens` usage when returned.
 
 ## Using from any OpenAI client
 
@@ -235,19 +267,27 @@ clients that omit `max_tokens`, start the proxy with
   requests queue. There is also a 100 MB upload limit per media file,
   a 64-frame video cap, and a 64-media-file cap per conversation.
 - The proxy accepts at most 128 MB of request body and fetches media
-  URLs itself. URLs must resolve to public IP addresses and redirects
-  are revalidated, but DNS rebinding remains a residual risk; keep the
-  proxy bound to `127.0.0.1` unless you trust every client. Downloaded
+  URLs itself. URLs must use port 80 or 443 and resolve only to public
+  IP addresses (NAT64/6to4-embedded private addresses included); the
+  connection then dials the validated IP directly, with the original
+  hostname kept for TLS, so a rebinding DNS answer cannot redirect the
+  fetch. Keep the proxy bound to `127.0.0.1` unless you trust every
+  client. Downloaded
   media is cached for 15 minutes (at most 128 URLs) and uploaded media
   for one hour (at most 256 files). If a Space restart invalidates a
-  cached path, both caches are cleared automatically, so retry the
-  request once.
+  cached path, both caches are cleared automatically. Non-streaming
+  requests then retry once automatically with fresh uploads; for a
+  streaming request, retry the request once.
 - The Space sleeps after roughly 48 hours without traffic. The first
-  request after a sleep can take tens of seconds; the proxy retries for
-  about 30 seconds before reporting an upstream error.
+  request after a sleep can take tens of seconds; the proxy retries
+  with roughly 30 seconds of backoff between attempts before reporting
+  an upstream error.
 - `stop`, `logprobs`, and `n > 1` are not supported by the Space and are
   ignored or rejected as appropriate. Non-text `response_format` modes
   (JSON object/schema) return 400 instead of silently producing prose.
+- `reasoning_content` from earlier assistant turns is not replayed: the
+  Space history format has no slot for it, so only visible content and
+  tool calls carry over between turns.
 
 ## Running the model yourself
 

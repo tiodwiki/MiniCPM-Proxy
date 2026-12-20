@@ -2,15 +2,21 @@
 Description=MiniCPM OpenAI-compatible proxy (35B-A3B, HF Space)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
-WorkingDirectory=%h/hf-space-openai-proxy
+WorkingDirectory=%h/MiniCPM-Proxy
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/usr/bin/python3 %h/hf-space-openai-proxy/proxy.py --host 127.0.0.1 --port 8010 --api-key-file %h/hf-space-openai-proxy/.api-key
+ExecStart=/usr/bin/python3 %h/MiniCPM-Proxy/proxy.py --host 127.0.0.1 --port 8010 --api-key-file %h/MiniCPM-Proxy/.api-key
 Restart=always
 RestartSec=3
+MemoryMax=1G
+TasksMax=64
+LimitNOFILE=256
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
